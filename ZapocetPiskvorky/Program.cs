@@ -1,4 +1,4 @@
-﻿using System.Collections;
+using System.Collections;
 using TorchSharp;
 using static TorchSharp.torch.nn;
 using static TorchSharp.torch.nn.functional;
@@ -38,7 +38,7 @@ namespace ZapocetPiskvorky
 
         public torch.Tensor GetNextState(torch.Tensor state, int action, int player)
         {
-            int row = action / NUMROWS;
+            int row = action / NUMCOL;
             int col = action % NUMCOL;
             state[row, col] = player;
             return state;
@@ -53,7 +53,7 @@ namespace ZapocetPiskvorky
         {
             if (action < 0) return false;
 
-            int row = action / NUMROWS;
+            int row = action / NUMCOL;
             int col = action % NUMCOL;
             int player = state[row, col].ToInt16();
             int[,] directions = {
@@ -254,8 +254,8 @@ namespace ZapocetPiskvorky
                     node = node.Select();
                 }
                 bool terminated = game.GetTerminated(node.State, node.ActionTaken);
-                int value = game.GetValue();
-                value = game.GetOpponentValue(value);
+                double value = game.GetValue();
+                value = -value;
 
                 if (!terminated)
                 {
@@ -367,7 +367,7 @@ namespace ZapocetPiskvorky
         {
             bool terminated = game.GetTerminated(this.State, this.ActionTaken);
             int value = game.GetValue();
-            value = game.GetOpponentValue(value);
+            value = -value;
 
             if (terminated == true)
             {
@@ -385,19 +385,19 @@ namespace ZapocetPiskvorky
                 value = game.GetValue();
                 if (rollOutPlayer == -1)
                 {
-                    value = game.GetOpponentValue(value);
+                    value = -value;
                 }
                 rollOutPlayer = game.GetOpponent(rollOutPlayer);
             }
             return value;
         }
 
-        public void Backpropagate(int value)
+        public void Backpropagate(double value)
         {
             this.valueSum += value;
             this.visitCount++;
 
-            value = game.GetOpponentValue(value);
+            value = -value;
             if (parent != null)
             {
                 parent.Backpropagate(value);
@@ -439,8 +439,8 @@ namespace ZapocetPiskvorky
                     node = node.Select();
                 }
                 bool terminated = game.GetTerminated(node.State, node.ActionTaken);
-                int value = game.GetValue();
-                value = game.GetOpponentValue(value);
+                double value = game.GetValue();
+                value = -value;
 
                 if (!terminated)
                 {
@@ -451,7 +451,7 @@ namespace ZapocetPiskvorky
                     validMoves = game.GetValidMoves(node.State);
                     policy = policy * validMoves;       //hides invalid moves
                     policy /= policy.sum();
-                    value = tensorValue.ToInt32();
+                    value = tensorValue.ToDouble();
                     node.Expand(policy);
                 }
                 node.Backpropagate(value);
@@ -557,12 +557,12 @@ namespace ZapocetPiskvorky
             return child;
         }
 
-        public void Backpropagate(int value)
+        public void Backpropagate(double value)
         {
             this.valueSum += value;
             this.visitCount++;
 
-            value = game.GetOpponentValue(value);
+            value = -value;
             if (parent != null)
             {
                 parent.Backpropagate(value);
@@ -626,7 +626,7 @@ namespace ZapocetPiskvorky
                 actionProbs = nnmcts.Search(neutralState);
 
 
-                statesMemory[index] = encoder.encode(state);
+                statesMemory[index] = encoder.encode(neutralState);
                 probsMemory[index] = actionProbs;
                 playerMemory[index] = player;
                 
@@ -744,8 +744,8 @@ namespace ZapocetPiskvorky
             Game ticTacToe = new Game();
             int player = 1;
             Encoder encoder = new Encoder();
-            StreamReader inputReader = new StreamReader(@"C:\Users\rdjch\source\repos\ZapocetPiskvorky\ZapocetPiskvorky\input.txt");
-            StreamReader outputReader = new StreamReader(@"C:\Users\rdjch\source\repos\ZapocetPiskvorky\ZapocetPiskvorky\output.txt");
+            StreamReader inputReader = new StreamReader("input.txt");
+            StreamReader outputReader = new StreamReader("output.txt");
             List<int> input = new List<int>();
             List<int> output = new List<int>();
             while (!inputReader.EndOfStream)
@@ -835,8 +835,8 @@ namespace ZapocetPiskvorky
                         node = node.Select();
                     }
                     bool terminated = game.GetTerminated(node.State, node.ActionTaken);
-                    int value = game.GetValue();
-                    value = game.GetOpponentValue(value);
+                    double value = game.GetValue();
+                    value = -value;
 
                     if (terminated)
                     {
@@ -874,7 +874,7 @@ namespace ZapocetPiskvorky
                 {
                     NNNode node = spGames[expandableSpGame[j].ToInt32()].Node;
                     Tensor spgPolicy = policy[j];
-                    int spgValue = tensorValue[j].ToInt32();
+                    double spgValue = tensorValue[j].ToDouble();
 
                     torch.Tensor validMoves = game.GetValidMoves(node.State);
                     spgPolicy = spgPolicy * validMoves;
@@ -1044,6 +1044,7 @@ namespace ZapocetPiskvorky
 
                 model.zero_grad();
                 optimizer.zero_grad();
+                loss.backward();
                 optimizer.step();
 
             }
@@ -1175,8 +1176,9 @@ namespace ZapocetPiskvorky
 
             param.Add("dirichletEpsilon", 0.25);
             param.Add("dirichletAlpha", 0.3);
-            string loadPath = "C:\\Users\\rdjch\\source\\repos\\ZapocetPiskvorky\\ZapocetPiskvorky\\NumSearches10000\\model_900_Best.dat";
-            string savePath = "C:\\Users\\rdjch\\source\\repos\\ZapocetPiskvorky\\ZapocetPiskvorky\\Test\\";
+            string loadPath = "models/model_best.dat";
+            string savePath = "models/";
+            System.IO.Directory.CreateDirectory(savePath);
             Game game = new Game();
             Device device = new Device("cpu");
             if(torch.cuda.is_available())
