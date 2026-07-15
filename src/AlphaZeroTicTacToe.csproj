@@ -9,7 +9,7 @@
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="TorchSharp-cpu" Version="0.100.2" />
+    <PackageReference Include="TorchSharp-cuda-linux" Version="0.100.2" />
   </ItemGroup>
 
 </Project>

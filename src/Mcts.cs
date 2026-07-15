@@ -1,37 +1,163 @@
-using System.Text;
+using System;
+using System.Collections.Generic;
+using System.Linq;
 using TorchSharp;
-using TorchSharp.Modules;
 using static TorchSharp.torch;
-using static TorchSharp.torch.nn;
-using static TorchSharp.torch.nn.functional;
-using static TorchSharp.TensorExtensionMethods;
 
 namespace AlphaZeroTicTacToe
 {
+    /// <summary>
+    /// Small sampling helpers implemented in plain C#, so the search loop never has to reach
+    /// into the tensor library for scalars.
+    /// </summary>
+    internal static class Sampling
+    {
+        /// <summary>Standard normal via Box-Muller.</summary>
+        private static double NextNormal(Random rng)
+        {
+            double u1 = 1.0 - rng.NextDouble();
+            double u2 = rng.NextDouble();
+            return Math.Sqrt(-2.0 * Math.Log(u1)) * Math.Sin(2.0 * Math.PI * u2);
+        }
+
+        /// <summary>Gamma(shape, 1) via Marsaglia-Tsang.</summary>
+        private static double NextGamma(Random rng, double shape)
+        {
+            if (shape < 1.0)
+            {
+                // Boost a sub-1 shape into the a >= 1 regime, then scale back.
+                double u = rng.NextDouble();
+                return NextGamma(rng, shape + 1.0) * Math.Pow(u, 1.0 / shape);
+            }
+
+            double d = shape - 1.0 / 3.0;
+            double c = 1.0 / Math.Sqrt(9.0 * d);
+            while (true)
+            {
+                double x = NextNormal(rng);
+                double v = 1.0 + c * x;
+                if (v <= 0) continue;
+                v = v * v * v;
+                double u = rng.NextDouble();
+                if (Math.Log(u) < 0.5 * x * x + d - d * v + d * Math.Log(v))
+                {
+                    return d * v;
+                }
+            }
+        }
+
+        /// <summary>A symmetric Dirichlet(alpha, ..., alpha) sample of length <paramref name="n"/>.</summary>
+        public static float[] Dirichlet(Random rng, int n, double alpha)
+        {
+            float[] sample = new float[n];
+            double sum = 0;
+            for (int i = 0; i < n; i++)
+            {
+                double g = NextGamma(rng, alpha);
+                sample[i] = (float)g;
+                sum += g;
+            }
+            if (sum <= 0) sum = 1;
+            for (int i = 0; i < n; i++) sample[i] /= (float)sum;
+            return sample;
+        }
+
+        /// <summary>Samples an index from unnormalised non-negative weights.</summary>
+        public static int SampleFromWeights(Random rng, double[] weights)
+        {
+            double total = 0;
+            for (int i = 0; i < weights.Length; i++) total += weights[i];
+
+            if (total <= 0)
+            {
+                // Unreachable while NumSearches >= 1 (the root always accrues visits). Failing
+                // loudly beats silently returning an arbitrary, possibly illegal, cell.
+                throw new InvalidOperationException("SampleFromWeights: all weights are zero.");
+            }
+
+            double target = rng.NextDouble() * total;
+            double running = 0;
+            for (int i = 0; i < weights.Length; i++)
+            {
+                running += weights[i];
+                // Strictly greater, and only for a positive weight: with >= a zero-weight entry
+                // could be returned when target lands exactly on a cumulative boundary (e.g.
+                // target == 0), which would mean playing an illegal move.
+                if (weights[i] > 0 && running > target) return i;
+            }
+            // Floating-point round-off can leave `running` a hair under `target`; fall back to
+            // the last action that actually has weight.
+            for (int i = weights.Length - 1; i >= 0; i--)
+            {
+                if (weights[i] > 0) return i;
+            }
+            return 0;
+        }
+    }
+
+    /// <summary>Shared helpers for turning raw network priors into a legal, normalised policy.</summary>
+    internal static class PolicyMath
+    {
+        /// <summary>Zeroes illegal moves and renormalises in place. Falls back to uniform-over-legal.</summary>
+        public static void MaskAndNormalize(float[] policy, bool[] validMoves)
+        {
+            float sum = 0;
+            for (int i = 0; i < policy.Length; i++)
+            {
+                if (!validMoves[i]) policy[i] = 0f;
+                sum += policy[i];
+            }
+
+            if (sum > 0)
+            {
+                for (int i = 0; i < policy.Length; i++) policy[i] /= sum;
+                return;
+            }
+
+            // The network put all its mass on illegal moves: spread evenly over the legal ones.
+            int legal = 0;
+            for (int i = 0; i < validMoves.Length; i++) if (validMoves[i]) legal++;
+            if (legal == 0) return;
+            for (int i = 0; i < policy.Length; i++) policy[i] = validMoves[i] ? 1f / legal : 0f;
+        }
+
+        /// <summary>Blends Dirichlet exploration noise into a root policy.</summary>
+        public static void AddDirichletNoise(float[] policy, float[] noise, double epsilon)
+        {
+            for (int i = 0; i < policy.Length; i++)
+            {
+                policy[i] = (float)((1 - epsilon) * policy[i] + epsilon * noise[i]);
+            }
+        }
+    }
+
     /// <summary>Plain Monte-Carlo Tree Search with random roll-outs (no neural network).</summary>
     public class MCTS
     {
-        Game game;
-        AlphaZeroConfig config;
+        private readonly Game game;
+        private readonly AlphaZeroConfig config;
+
         public MCTS(Game game, AlphaZeroConfig config)
         {
             this.game = game;
             this.config = config;
         }
 
-        public virtual torch.Tensor Search(torch.Tensor state)
+        /// <summary>Returns visit-count probabilities over all actions for <paramref name="board"/>.</summary>
+        public virtual double[] Search(int[] board)
         {
-            Node root = new Node(game, config, state);
-            for (int i = 0; i < config.NumSearches;i++)
+            Node root = new Node(game, config, board);
+
+            for (int i = 0; i < config.NumSearches; i++)
             {
                 Node node = root;
-                while (node.IsFullyExpanded()==true)
+                while (node.IsFullyExpanded())
                 {
                     node = node.Select();
                 }
-                bool terminated = game.GetTerminated(node.State, node.ActionTaken);
-                double value = game.GetValue();
-                value = -value;
+
+                bool terminated = game.GetTerminated(node.Board, node.ActionTaken, out int outcome);
+                double value = -outcome;
 
                 if (!terminated)
                 {
@@ -40,154 +166,222 @@ namespace AlphaZeroTicTacToe
                 }
                 node.Backpropagate(value);
             }
-            torch.Tensor action_probs = torch.zeros(game.ActionSize);
-            foreach(Node child in root.Children)
+
+            double[] actionProbs = new double[game.ActionSize];
+            double total = 0;
+            foreach (Node child in root.Children)
             {
-                action_probs[child.ActionTaken] = child.VisitCount;
+                actionProbs[child.ActionTaken] = child.VisitCount;
+                total += child.VisitCount;
             }
-            action_probs /= action_probs.sum();
-            return action_probs;
+            if (total > 0)
+            {
+                for (int i = 0; i < actionProbs.Length; i++) actionProbs[i] /= total;
+            }
+            return actionProbs;
         }
     }
+
     /// <summary>A node in the plain MCTS tree.</summary>
     public class Node
     {
-        Game game;
-        AlphaZeroConfig config;
-        torch.Tensor state;
-        public torch.Tensor State
-        {
-            get { return state; }
-        }
-        Node? parent;
-        int actionTaken;
-        public int ActionTaken
-        {
-            get { return actionTaken; }
-        }
-        List<Node> children = new();
-        public List<Node> Children
-        {
-            get { return children; }
-        }
-        torch.Tensor expandableMoves;
-        int visitCount = 0;
-        public int VisitCount
-        {
-            get { return visitCount; }
-        }
-        double valueSum = 0;
-        public Node(Game game, AlphaZeroConfig config, torch.Tensor state)
-        {
-            this.game = game;
-            this.config = config;
-            this.state = state;
-            this.parent = null;
-            this.actionTaken = -1;
-            this.expandableMoves = game.GetValidMoves(state);
+        private readonly Game game;
+        private readonly AlphaZeroConfig config;
+        private readonly Node? parent;
+        private readonly bool[] expandableMoves;
+        private int expandableCount;
+        private double valueSum;
 
-        }
-        public Node(Game game, AlphaZeroConfig config, torch.Tensor state, Node parent, int actionTaken)
+        public int[] Board { get; }
+        public int ActionTaken { get; }
+        public List<Node> Children { get; } = new();
+        public int VisitCount { get; private set; }
+
+        public Node(Game game, AlphaZeroConfig config, int[] board, Node? parent = null, int actionTaken = -1)
         {
             this.game = game;
             this.config = config;
-            this.state = state;
+            this.Board = board;
             this.parent = parent;
-            this.actionTaken = actionTaken;
-            this.expandableMoves = game.GetValidMoves(state);
+            this.ActionTaken = actionTaken;
+            this.expandableMoves = game.GetValidMoves(board);
+            this.expandableCount = game.CountValidMoves(board);
         }
 
-        public bool IsFullyExpanded()
-        {
-            return expandableMoves.sum().ToInt16() == 0 && children.Count > 0;
-        }
+        public bool IsFullyExpanded() => expandableCount == 0 && Children.Count > 0;
 
         public double GetUcb(Node child)
         {
-            double q_value = 1 - ((child.valueSum / child.visitCount) + 1) / 2;
-            return (q_value + config.C * Math.Sqrt(Math.Log(this.visitCount) / child.visitCount));
+            // Child values are from the opponent's perspective, hence 1 - (...).
+            double q = 1 - ((child.valueSum / child.VisitCount) + 1) / 2;
+            return q + config.C * Math.Sqrt(Math.Log(VisitCount) / child.VisitCount);
         }
+
         public Node Select()
         {
-            Node? bestChild = null;
+            Node? best = null;
             double bestUcb = double.MinValue;
-
-            foreach (Node child in children)
+            foreach (Node child in Children)
             {
                 double ucb = GetUcb(child);
                 if (ucb > bestUcb)
                 {
-                    bestChild = child;
+                    best = child;
                     bestUcb = ucb;
                 }
             }
-            return bestChild!;
+            return best!;
         }
 
         public Node Expand()
         {
+            // Pick a uniformly random move among those not yet expanded.
+            int pick = Random.Shared.Next(expandableCount);
+            int action = -1;
+            for (int i = 0; i < expandableMoves.Length; i++)
+            {
+                if (!expandableMoves[i]) continue;
+                if (pick == 0) { action = i; break; }
+                pick--;
+            }
 
-            torch.Tensor idx = expandableMoves.nonzero();
-            int action = idx[torch.randint(idx.size(0), 1)].ToInt16();  //gets random possible action
+            expandableMoves[action] = false;
+            expandableCount--;
 
-            expandableMoves[action] = 0;
+            int[] childBoard = game.GetNextState(Board, action, 1);
+            childBoard = game.ChangePerspective(childBoard, -1);
 
-            torch.Tensor childState = state.clone();
-            childState = game.GetNextState(childState, action, 1);
-            childState = game.ChangePerspective(childState, -1);
-            Node child = new Node(game, config, childState, this, action);
-            this.children.Add(child);
-            return child!;
+            Node child = new Node(game, config, childBoard, this, action);
+            Children.Add(child);
+            return child;
         }
 
+        /// <summary>Plays the position out with uniformly random moves and returns the outcome.</summary>
         public int Simulate()
         {
-            bool terminated = game.GetTerminated(this.State, this.ActionTaken);
-            int value = game.GetValue();
-            value = -value;
+            bool terminated = game.GetTerminated(Board, ActionTaken, out int outcome);
+            int value = -outcome;
+            if (terminated) return value;
 
-            if (terminated == true)
+            int[] rollout = (int[])Board.Clone();
+            int rolloutPlayer = 1;
+
+            while (true)
             {
-                return value;
-            }
-            torch.Tensor rollOutState = state.clone();
-            int rollOutPlayer = 1;
-            while (!terminated)
-            {
-                torch.Tensor validMoves = game.GetValidMoves(rollOutState);
-                torch.Tensor idx = validMoves.nonzero();
-                int action = idx[torch.randint(idx.size(0), 1)].ToInt16();      //gets random possible action
-                rollOutState = game.GetNextState(rollOutState, action, rollOutPlayer);
-                terminated = game.GetTerminated(rollOutState, action);
-                value = game.GetValue();
-                if (rollOutPlayer == -1)
+                int remaining = game.CountValidMoves(rollout);
+                int pick = Random.Shared.Next(remaining);
+                int action = -1;
+                for (int i = 0; i < rollout.Length; i++)
                 {
-                    value = -value;
+                    if (rollout[i] != 0) continue;
+                    if (pick == 0) { action = i; break; }
+                    pick--;
                 }
-                rollOutPlayer = game.GetOpponent(rollOutPlayer);
+
+                rollout[action] = rolloutPlayer;     // safe: rollout is a private copy
+                terminated = game.GetTerminated(rollout, action, out outcome);
+                value = outcome;
+                if (rolloutPlayer == -1) value = -value;
+                if (terminated) return value;
+
+                rolloutPlayer = game.GetOpponent(rolloutPlayer);
             }
-            return value;
         }
 
         public void Backpropagate(double value)
         {
-            this.valueSum += value;
-            this.visitCount++;
-
-            value = -value;
-            if (parent != null)
-            {
-                parent.Backpropagate(value);
-            }
+            valueSum += value;
+            VisitCount++;
+            parent?.Backpropagate(-value);
         }
     }
-    /// <summary>Neural-network-guided MCTS: priors and leaf values come from the ResNet.</summary>
+
+    /// <summary>A node in the neural MCTS tree, carrying a prior probability from the network.</summary>
+    public class NNNode
+    {
+        private readonly Game game;
+        private readonly AlphaZeroConfig config;
+        private readonly NNNode? parent;
+        private readonly double prior;
+        private double valueSum;
+
+        public int[] Board { get; }
+        public int ActionTaken { get; }
+        public List<NNNode> Children { get; } = new();
+        public int VisitCount { get; private set; }
+
+        public NNNode(Game game, AlphaZeroConfig config, int[] board,
+                      NNNode? parent = null, int actionTaken = -1, double prior = 0, int visitCount = 0)
+        {
+            this.game = game;
+            this.config = config;
+            this.Board = board;
+            this.parent = parent;
+            this.ActionTaken = actionTaken;
+            this.prior = prior;
+            this.VisitCount = visitCount;
+        }
+
+        public bool IsFullyExpanded() => Children.Count > 0;
+
+        public double GetUcb(NNNode child)
+        {
+            double q = child.VisitCount == 0
+                ? 0
+                : 1 - ((child.valueSum / child.VisitCount) + 1) / 2;
+            return q + config.C * child.prior * (Math.Sqrt(VisitCount) / (child.VisitCount + 1));
+        }
+
+        public NNNode Select()
+        {
+            NNNode? best = null;
+            double bestUcb = double.MinValue;
+            foreach (NNNode child in Children)
+            {
+                double ucb = GetUcb(child);
+                if (ucb > bestUcb)
+                {
+                    best = child;
+                    bestUcb = ucb;
+                }
+            }
+            return best!;
+        }
+
+        /// <summary>Creates one child per action with non-zero prior.</summary>
+        public void Expand(float[] policy)
+        {
+            for (int action = 0; action < policy.Length; action++)
+            {
+                if (policy[action] <= 0) continue;
+
+                int[] childBoard = game.GetNextState(Board, action, 1);
+                childBoard = game.ChangePerspective(childBoard, -1);
+                Children.Add(new NNNode(game, config, childBoard, this, action, policy[action]));
+            }
+        }
+
+        public void Backpropagate(double value)
+        {
+            valueSum += value;
+            VisitCount++;
+            parent?.Backpropagate(-value);
+        }
+    }
+
+    /// <summary>
+    /// Neural-network-guided MCTS for a single position.
+    ///
+    /// The tree is pure C#; the network is consulted through <see cref="Evaluate"/>, which is the
+    /// only place a tensor exists.
+    /// </summary>
     public class NNMCTS
     {
-        ResNet model;
-        Game game;
-        AlphaZeroConfig config;
-        Encoder encoder;
+        private readonly ResNet model;
+        private readonly Game game;
+        private readonly AlphaZeroConfig config;
+        private readonly Encoder encoder;
+
         public NNMCTS(Game game, AlphaZeroConfig config, ResNet model, Encoder encoder)
         {
             this.game = game;
@@ -195,166 +389,86 @@ namespace AlphaZeroTicTacToe
             this.model = model;
             this.encoder = encoder;
         }
-        public  torch.Tensor Search(torch.Tensor state)
-        {
-            NNNode root = new NNNode(game, config, state);
-            Tuple<Tensor, Tensor> output = model.forward(encoder.encode(state).to(model.Device));
-            torch.Tensor policy = output.Item1;
-            policy = softmax(policy, dim: 1);
-            Dirichlet dirichlet = torch.distributions.Dirichlet(torch.full_like(policy, config.DirichletAlpha));
-            policy = (1 - config.DirichletEpsilon) * policy + config.DirichletEpsilon * dirichlet.sample(new long[] { 1 }).squeeze();
 
-            torch.Tensor validMoves = game.GetValidMoves(state);
-            policy = policy * validMoves;
-            policy /= policy.sum();
-            root.Expand(policy);
+        /// <summary>One network call for one board. Returns the softmaxed priors and the value.</summary>
+        private (float[] policy, float value) Evaluate(int[] board)
+        {
+            using var scope = torch.NewDisposeScope();
+            using (torch.no_grad())
+            {
+                var output = model.forward(encoder.Encode(board, model.Device));
+                float[] policy = torch.softmax(output.Item1, 1).cpu().data<float>().ToArray();
+                float value = output.Item2.cpu().data<float>()[0];
+                return (policy, value);
+            }
+        }
+
+        public double[] Search(int[] board)
+        {
+            // visitCount starts at 1 so the sqrt(parent visits) term in PUCT is non-zero on the
+            // first simulation; with 0 every child scores exactly 0 and the priors are ignored.
+            // This matches NNMCTSParallel, which is the path the network was trained with.
+            NNNode root = new NNNode(game, config, board, visitCount: 1);
+
+            (float[] rootPolicy, _) = Evaluate(board);
+            if (config.DirichletEpsilon > 0)
+            {
+                float[] noise = Sampling.Dirichlet(Random.Shared, game.ActionSize, config.DirichletAlpha);
+                PolicyMath.AddDirichletNoise(rootPolicy, noise, config.DirichletEpsilon);
+            }
+            PolicyMath.MaskAndNormalize(rootPolicy, game.GetValidMoves(board));
+            root.Expand(rootPolicy);
 
             for (int i = 0; i < config.NumSearches; i++)
             {
                 NNNode node = root;
-                while (node.IsFullyExpanded() == true)
+                while (node.IsFullyExpanded())
                 {
                     node = node.Select();
                 }
-                bool terminated = game.GetTerminated(node.State, node.ActionTaken);
-                double value = game.GetValue();
-                value = -value;
+
+                bool terminated = game.GetTerminated(node.Board, node.ActionTaken, out int outcome);
+                double value = -outcome;
 
                 if (!terminated)
                 {
-                    output = model.forward((encoder.encode(node.State).to(model.Device)).unsqueeze(0));
-                    policy = output.Item1;
-                    torch.Tensor tensorValue = output.Item2;
-                    policy = torch.softmax(policy, dim: 1).squeeze(0);
-                    validMoves = game.GetValidMoves(node.State);
-                    policy = policy * validMoves;       //hides invalid moves
-                    policy /= policy.sum();
-                    value = tensorValue.ToDouble();
+                    (float[] policy, float leafValue) = Evaluate(node.Board);
+                    PolicyMath.MaskAndNormalize(policy, game.GetValidMoves(node.Board));
+                    value = leafValue;
                     node.Expand(policy);
                 }
                 node.Backpropagate(value);
             }
-            torch.Tensor actionProbs = torch.zeros(game.ActionSize);
+
+            double[] actionProbs = new double[game.ActionSize];
+            double total = 0;
             foreach (NNNode child in root.Children)
             {
                 actionProbs[child.ActionTaken] = child.VisitCount;
+                total += child.VisitCount;
             }
-            actionProbs /= actionProbs.sum();
+            if (total > 0)
+            {
+                for (int i = 0; i < actionProbs.Length; i++) actionProbs[i] /= total;
+            }
             return actionProbs;
         }
     }
-    /// <summary>A node in the neural MCTS tree, carrying a prior probability.</summary>
-    public class NNNode
-    {
-        Game game;
-        AlphaZeroConfig config;
-        torch.Tensor state;
-        public torch.Tensor State
-        {
-            get { return state; }
-        }
-        NNNode? parent;
-        int actionTaken;
-        public int ActionTaken
-        {
-            get { return actionTaken; }
-        }
-        List<NNNode> children = new();
-        public List<NNNode> Children
-        {
-            get { return children; }
-        }
-        int visitCount = 0;
-        public int VisitCount
-        {
-            get { return visitCount; }
-        }
-        double valueSum = 0;
-        double prior = 0;
-        public NNNode(Game game, AlphaZeroConfig config, torch.Tensor state, NNNode? parent=null, int actionTaken=-1, double prior = 0, int visitCount=0)
-        {
-            this.game = game;
-            this.config = config;
-            this.state = state;
-            this.parent = parent;
-            this.actionTaken = actionTaken;
-            this.prior = prior;
-            this.visitCount = visitCount;
-        }
 
-        public bool IsFullyExpanded()
-        {
-            return children.Count > 0;
-        }
-
-        public double GetUcb(NNNode child)
-        {
-            double q_value;
-            if (child.visitCount == 0)
-            {
-                q_value = 0;
-            }
-            else
-            {
-                q_value = 1 - ((child.valueSum / child.visitCount) + 1) / 2;
-            }
-            return q_value + config.C * child.prior * (Math.Sqrt(visitCount) / (child.visitCount+1));
-
-        }
-        public NNNode Select()
-        {
-            NNNode? bestChild = null;
-            double bestUcb = double.MinValue;
-
-            foreach (NNNode child in children)
-            {
-                double ucb = GetUcb(child);
-                if (ucb > bestUcb)
-                {
-                    bestChild = child;
-                    bestUcb = ucb;
-                }
-            }
-            return bestChild!;
-        }
-
-        public NNNode Expand(torch.Tensor policy)
-        {
-            NNNode? child = null;
-            for (int i=0; i < policy.size(0); i++)
-            {
-                if (policy[i].ToDouble()>0)
-                {
-                    int action = i;
-                    torch.Tensor childState = state.clone();
-                    childState = game.GetNextState(childState, action, 1);
-                    childState = game.ChangePerspective(childState, -1);
-                    child = new NNNode(game, config, childState, this, action, policy[i].ToDouble());
-                    this.children.Add(child);
-                }
-            }
-            return child!;
-        }
-
-        public void Backpropagate(double value)
-        {
-            this.valueSum += value;
-            this.visitCount++;
-
-            value = -value;
-            if (parent != null)
-            {
-                parent.Backpropagate(value);
-            }
-        }
-    }
-    /// <summary>Batched neural MCTS that searches many self-play games at once.</summary>
+    /// <summary>
+    /// Batched neural MCTS that searches many self-play games at once.
+    ///
+    /// Each search step gathers the leaf of every unfinished game and evaluates them all in a
+    /// single network call, so the GPU sees a batch of <c>NumParallelGames</c> rather than one
+    /// position at a time.
+    /// </summary>
     public class NNMCTSParallel
     {
-        ResNet model;
-        Game game;
-        AlphaZeroConfig config;
-        Encoder encoder;
+        private readonly ResNet model;
+        private readonly Game game;
+        private readonly AlphaZeroConfig config;
+        private readonly Encoder encoder;
+
         public NNMCTSParallel(Game game, AlphaZeroConfig config, ResNet model, Encoder encoder)
         {
             this.game = game;
@@ -362,155 +476,135 @@ namespace AlphaZeroTicTacToe
             this.model = model;
             this.encoder = encoder;
         }
-        public void Search(torch.Tensor states, SPG[] spGames)
+
+        /// <summary>
+        /// The single tensor boundary: encode a batch of boards, run the network, and bring the
+        /// results back as plain arrays in one transfer.
+        /// </summary>
+        private (float[][] policies, float[] values) Evaluate(IReadOnlyList<int[]> boards)
         {
-            torch.Tensor tensorValue = null!;
-            Tuple<Tensor, Tensor> output = model.forward(encoder.encode(states).to(model.Device));
-            torch.Tensor policy = output.Item1;
-            policy = softmax(policy, dim: 1);
-            Dirichlet dirichlet = torch.distributions.Dirichlet(torch.full_like(policy, config.DirichletAlpha));
-            policy = (1 - config.DirichletEpsilon) * policy + config.DirichletEpsilon * dirichlet.sample(new long[] {1}).squeeze();
+            using var scope = torch.NewDisposeScope();
+            using (torch.no_grad())
+            {
+                var output = model.forward(encoder.Encode(boards, model.Device));
+                float[] flatPolicy = torch.softmax(output.Item1, 1).cpu().data<float>().ToArray();
+                float[] flatValue = output.Item2.cpu().data<float>().ToArray();
+
+                int n = boards.Count;
+                int actions = game.ActionSize;
+                float[][] policies = new float[n][];
+                for (int i = 0; i < n; i++)
+                {
+                    policies[i] = new float[actions];
+                    Array.Copy(flatPolicy, i * actions, policies[i], 0, actions);
+                }
+                return (policies, flatValue);
+            }
+        }
+
+        public void Search(IReadOnlyList<int[]> neutralBoards, SPG[] spGames)
+        {
+            if (neutralBoards.Count != spGames.Length)
+            {
+                throw new ArgumentException(
+                    $"Expected one board per game, got {neutralBoards.Count} boards for {spGames.Length} games.");
+            }
+
+            // --- Root: one batched evaluation for every game ---
+            (float[][] rootPolicies, _) = Evaluate(neutralBoards);
 
             for (int i = 0; i < spGames.Length; i++)
             {
-                Tensor spgPolicy = policy[i];
-                torch.Tensor validMoves = game.GetValidMoves(states[i]);
-                spgPolicy = spgPolicy * validMoves;
-                spgPolicy /= spgPolicy.sum();
-                spGames[i].Root = new NNNode(game, config, states[i], visitCount:1);
-                spGames[i].Root!.Expand(spgPolicy);
+                float[] policy = rootPolicies[i];
+                if (config.DirichletEpsilon > 0)
+                {
+                    float[] noise = Sampling.Dirichlet(Random.Shared, game.ActionSize, config.DirichletAlpha);
+                    PolicyMath.AddDirichletNoise(policy, noise, config.DirichletEpsilon);
+                }
+                PolicyMath.MaskAndNormalize(policy, game.GetValidMoves(neutralBoards[i]));
 
+                spGames[i].Root = new NNNode(game, config, neutralBoards[i], visitCount: 1);
+                spGames[i].Root!.Expand(policy);
             }
 
-            for (int i = 0; i < config.NumSearches; i++)
+            // --- Simulations ---
+            for (int search = 0; search < config.NumSearches; search++)
             {
+                // Walk every game's tree down to a leaf.
                 for (int j = 0; j < spGames.Length; j++)
                 {
                     spGames[j].Node = null;
                     NNNode node = spGames[j].Root!;
-                    while (node.IsFullyExpanded() == true)
+                    while (node.IsFullyExpanded())
                     {
                         node = node.Select();
                     }
-                    bool terminated = game.GetTerminated(node.State, node.ActionTaken);
-                    double value = game.GetValue();
-                    value = -value;
 
+                    bool terminated = game.GetTerminated(node.Board, node.ActionTaken, out int outcome);
                     if (terminated)
                     {
-                        node.Backpropagate(value);
+                        node.Backpropagate(-outcome);
                     }
                     else
                     {
-                        spGames[j].Node = node;
+                        spGames[j].Node = node;      // needs a network evaluation
                     }
                 }
-                Tensor expandableSpGame = torch.zeros(spGames.Length);
+
+                // Evaluate all pending leaves in one batch.
+                List<int> pending = new();
                 for (int j = 0; j < spGames.Length; j++)
                 {
-                    if (spGames[j].Node != null)
-                    {
-                        expandableSpGame[j] = 1;
-                    }
+                    if (spGames[j].Node != null) pending.Add(j);
                 }
-                expandableSpGame = expandableSpGame.nonzero();
-                if (expandableSpGame.numel() > 0)
+                if (pending.Count == 0) continue;
+
+                List<int[]> leafBoards = new(pending.Count);
+                foreach (int j in pending) leafBoards.Add(spGames[j].Node!.Board);
+
+                (float[][] policies, float[] values) = Evaluate(leafBoards);
+
+                for (int k = 0; k < pending.Count; k++)
                 {
-                    Tensor[] temp = new Tensor[expandableSpGame.size(0)];
-                    for (int k = 0; k < expandableSpGame.size(0); k++)
-                    {
-                        temp[k] = spGames[expandableSpGame[k].ToInt16()].Node!.State;
-                    }
-                    states = torch.stack(temp);
-
-                    output = model.forward(encoder.encode(states).to(model.Device));
-                    policy = output.Item1;
-                    tensorValue = output.Item2;
-                    policy = torch.softmax(policy, dim: 1);
+                    NNNode node = spGames[pending[k]].Node!;
+                    float[] policy = policies[k];
+                    PolicyMath.MaskAndNormalize(policy, game.GetValidMoves(node.Board));
+                    node.Expand(policy);
+                    node.Backpropagate(values[k]);
                 }
-                for (int j = 0; j < expandableSpGame.numel(); j++)
-                {
-                    NNNode node = spGames[expandableSpGame[j].ToInt32()].Node!;
-                    Tensor spgPolicy = policy[j];
-                    double spgValue = tensorValue[j].ToDouble();
-
-                    torch.Tensor validMoves = game.GetValidMoves(node.State);
-                    spgPolicy = spgPolicy * validMoves;
-                    spgPolicy /= spgPolicy.sum();
-
-                    node.Expand(spgPolicy);
-                    node.Backpropagate(spgValue);
-                }
-
-
             }
         }
     }
-    /// <summary>Self-Play Game: per-game state and memory used during parallel self-play.</summary>
+
+    /// <summary>Self-Play Game: per-game board and the memory of positions visited.</summary>
     public class SPG
     {
-        Tensor state;
-        public Tensor State
-        {
-            get { return state; }
-            set { state = value; }
-        }
-        NNNode? root;
-        public NNNode? Root
-        {
-            get { return root; }
-            set { root = value; }
-        }
-        NNNode? node;
-        public NNNode? Node
-            {
-                get { return node; }
-                set { node = value; }
-            }
-        bool terminated;
-        public bool Terminated
-        {
-            get { return terminated; }
-            set { terminated = value;}
-        }
+        public int[] Board { get; set; }
+        public NNNode? Root { get; set; }
+        public NNNode? Node { get; set; }
+        public bool Terminated { get; set; }
 
-        Tensor[] statesMemory;
-        Tensor[] probsMemory;
-        int[] playersMemory;
-        int index;
+        private readonly List<int[]> boardsMemory = new();
+        private readonly List<double[]> probsMemory = new();
+        private readonly List<int> playersMemory = new();
+
         public SPG(Game game)
         {
-            state = game.GetInitialState();
-            index = 0;
-            statesMemory = new Tensor[game.ActionSize+1];
-            probsMemory = new Tensor[game.ActionSize+1];
-            playersMemory = new int[game.ActionSize+1];
-            root = null;
-            node = null;
-            terminated = false;
+            Board = game.GetInitialState();
+            Root = null;
+            Node = null;
+            Terminated = false;
         }
 
-        public void AddEntry(Tensor state, Tensor probs, int player)
+        public void AddEntry(int[] board, double[] probs, int player)
         {
-            statesMemory[index] = state;
-            probsMemory[index] = probs;
-            playersMemory[index] = player;
-            index++;
+            boardsMemory.Add(board);
+            probsMemory.Add(probs);
+            playersMemory.Add(player);
         }
 
-        public Tensor[] GetStates()
-        {
-            return statesMemory.Take<Tensor>(index).ToArray<Tensor>();
-        }
-
-        public Tensor[] GetProbs()
-        {
-            return probsMemory.Take<Tensor>(index).ToArray<Tensor>();
-        }
-
-        public int[] GetPlayers()
-        {
-            return playersMemory.Take<int>(index).ToArray<int>();
-        }
+        public IReadOnlyList<int[]> GetBoards() => boardsMemory;
+        public IReadOnlyList<double[]> GetProbs() => probsMemory;
+        public IReadOnlyList<int> GetPlayers() => playersMemory;
     }
 }

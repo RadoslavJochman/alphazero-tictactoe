@@ -1,421 +1,350 @@
-using System.Text;
+using System;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Threading;
 using TorchSharp;
 using TorchSharp.Modules;
 using static TorchSharp.torch;
-using static TorchSharp.torch.nn;
-using static TorchSharp.torch.nn.functional;
-using static TorchSharp.TensorExtensionMethods;
 
 namespace AlphaZeroTicTacToe
 {
-    /// <summary>Single-game self-play training loop.</summary>
-    public class AlphaZero
+    /// <summary>
+    /// Self-play training examples: a board, the MCTS visit-count distribution to imitate, and
+    /// the eventual game outcome from that position's point of view.
+    ///
+    /// Boards are kept as plain arrays and only encoded into tensors at training time, in
+    /// batches — storing pre-encoded tensors costs ~100x the memory for no benefit.
+    /// </summary>
+    public class TrainingData
     {
-        ResNet model;
-        Adam optimizer;
-        Game game;
-        AlphaZeroConfig config;
-        NNMCTS nnmcts;
-        Encoder encoder;
-        StringBuilder sb = new StringBuilder();
-        public AlphaZero(ResNet model, Adam optimizer, Encoder encoder, Game game, AlphaZeroConfig config)
+        public List<int[]> Boards { get; } = new();
+        public List<double[]> Probs { get; } = new();
+        public List<float> Values { get; } = new();
+
+        public int Count => Boards.Count;
+
+        public void Add(int[] board, double[] probs, float value)
         {
-            this.model = model;
-            this.optimizer = optimizer;
-            this.game = game;
-            this.config = config;
-            this.encoder = encoder;
-            this.nnmcts = new NNMCTS(game, config, model, encoder);
+            Boards.Add(board);
+            Probs.Add(probs);
+            Values.Add(value);
         }
 
-        public Tuple<torch.Tensor, torch.Tensor, torch.Tensor> SelfPlay()
+        public void Add(TrainingData other)
         {
-
-            int player = 1;
-            torch.Tensor state = game.GetInitialState();
-            bool terminated = false;
-            torch.Tensor actions = torch.arange(game.ActionSize);
-            Tensor[] statesMemory = new Tensor[game.ActionSize+1]; 
-            Tensor[] probsMemory = new Tensor[game.ActionSize+1];
-            int[] playerMemory = new int[game.ActionSize+1];
-            Tensor neutralState;
-            Tensor actionProbs;
-            Tensor temperatureActionProbs;
-            int action;
-            int index = 0;
-
-            while (terminated == false)
-            {
-                
-                neutralState = game.ChangePerspective(state, player);
-                actionProbs = nnmcts.Search(neutralState);
-
-
-                statesMemory[index] = encoder.encode(neutralState);
-                probsMemory[index] = actionProbs;
-                playerMemory[index] = player;
-                
-                temperatureActionProbs = actionProbs.pow((1 / config.Temperature));
-                action = actions[torch.distributions.Categorical(temperatureActionProbs).sample(new torch.Size(1))].ToInt16();      //gets random action using temperatureActionProbs as probabilities
-                state = game.GetNextState(state,action,player);
-                terminated = game.GetTerminated(state, action);
-                player = game.GetOpponent(player);
-                index++;
-            }
-            player = game.GetOpponent(player);
-            int value = game.GetValue();
-            int[] valueMemory = new int[index];
-                
-            for (int i=0; i < index; i++)
-            {
-                if (playerMemory[i] == player)
-                {
-                    valueMemory[i] = value;
-                    
-                }
-                else valueMemory[i] = game.GetOpponentValue(value);
-            }
-            Tensor states = torch.stack(statesMemory.Take<Tensor>(index).ToArray<Tensor>(), 0);
-            Tensor probs = torch.stack(probsMemory.Take<Tensor>(index).ToArray<Tensor>(), 0);
-            Tensor values = tensor(valueMemory);
-            return new Tuple<torch.Tensor,torch.Tensor,torch.Tensor>(states,probs,values);
-
-        }
-        public void Train(torch.Tensor statesMemory, torch.Tensor probsMemory, torch.Tensor valueMemory)
-        {
-            torch.Tensor shuffle = torch.randperm(statesMemory.size(0));
-            torch.Tensor states = statesMemory[shuffle].to(model.Device);            //shuffles dataset
-            torch.Tensor policyTarget = probsMemory[shuffle].to(model.Device);
-            torch.Tensor valueTarget = valueMemory[shuffle].to(model.Device);
-            torch.Tensor batchStates;
-            torch.Tensor batchPolicyTarget;
-            torch.Tensor batchValueTarget;
-            torch.Tensor loss=torch.zeros(1);
-            torch.Tensor policyLoss= torch.zeros(1);
-            torch.Tensor valueLoss = torch.zeros(1);
-            for (int i=0; i<valueTarget.size(0); i+=config.BatchSize)
-            {
-                long start = i;
-                long end = Math.Min(valueTarget.size(0) - i, config.BatchSize);
-                batchStates = states.slice(0, start, start + end, 1);
-                batchPolicyTarget = policyTarget.slice(0, start, start + end, 1);
-                batchValueTarget = valueTarget.slice(0, start, start + end, 1);
-
-                batchValueTarget = batchValueTarget.reshape(-1, 1);
-                batchValueTarget = batchValueTarget.type(torch.ScalarType.Float32);
-                batchPolicyTarget = batchPolicyTarget.type(torch.ScalarType.Float32);
-                batchStates = batchStates.type(torch.ScalarType.Float32);
-
-                Tuple<torch.Tensor, torch.Tensor> output = model.forward(batchStates);
-                torch.Tensor outPolicy = output.Item1;
-                torch.Tensor outValue = output.Item2;
-                policyLoss = torch.nn.functional.cross_entropy(outPolicy, batchPolicyTarget);
-                valueLoss = torch.nn.functional.mse_loss(outValue, batchValueTarget);
-                loss = policyLoss + valueLoss;
-                
-
-                model.zero_grad();
-                optimizer.zero_grad();
-                loss.backward();
-                optimizer.step();
-
-            }
-            Console.WriteLine("Loss policy: {0}", policyLoss.ToDouble());
-            Console.WriteLine("Loss value: {0}", valueLoss.ToDouble());
-            Console.WriteLine("Loss: {0}", loss.ToDouble());
-
-        }
-
-        public void Learn(string savePath)
-        {
-
-            for (int iteration = 0; iteration < config.NumIterations; iteration++)
-            {
-                Console.WriteLine("iteration {0}",iteration);
-                torch.Tensor[] statesMemory = new Tensor[config.NumSelfPlayIterations];
-                torch.Tensor[] probsMemory = new Tensor[config.NumSelfPlayIterations];
-                torch.Tensor[] valueMemory = new Tensor[config.NumSelfPlayIterations];
-                Tuple<torch.Tensor, torch.Tensor, torch.Tensor> temp;
-                model.eval();
-                for (int j = 0; j < config.NumSelfPlayIterations; j++)
-                {
-                    Console.WriteLine("Self-play {0}", j+1);
-                    temp = SelfPlay();
-                    statesMemory[j] = temp.Item1;
-                    probsMemory[j] = temp.Item2;
-                    valueMemory[j] = temp.Item3;
-                }
-                Tensor states = torch.cat(statesMemory, 0);
-                Tensor probs = torch.cat(probsMemory, 0);
-                Tensor values = torch.cat(valueMemory, 0);
-                model.train();
-                for (int epoch = 0; epoch < config.NumEpochs; epoch++)
-                {
-                    Console.WriteLine("epoch {0}",epoch);
-                    Train(states, probs, values);
-                }
-                test(model);
-                sb.Append(savePath);
-                sb.Append("model_");
-                sb.Append((config.NumSelfPlayIterations*(iteration+1)).ToString());
-                sb.Append(".dat");
-                model.save(sb.ToString());
-                sb.Clear();
-            }
-        }
-        private void test(ResNet model)
-        {
-            StringBuilder sb = new StringBuilder();
-            Game ticTacToe = new Game();
-            Encoder encoder = new Encoder();
-            StreamReader inputReader = new StreamReader("input.txt");
-            StreamReader outputReader = new StreamReader("output.txt");
-            List<int> input = new List<int>();
-            List<int> output = new List<int>();
-            while (!inputReader.EndOfStream)
-            {
-                string line = inputReader.ReadLine()!;
-                string[] values = line.Split(',');
-                foreach (string value in values)
-                {
-                    if (value != "")
-                    {
-                        input.Add(int.Parse(value));
-                    }
-
-                }
-            }
-            while (!outputReader.EndOfStream)
-            {
-                string line = outputReader.ReadLine()!;
-                string[] values = line.Split(',');
-                foreach (string value in values)
-                {
-                    if (value != "")
-                    {
-                        output.Add(int.Parse(value));
-                    }
-
-                }
-            }
-            int possitive = 0;
-            Tensor tensorInput = as_tensor(input);
-            tensorInput = reshape(tensorInput, new long[] { 5, 6, 6 });
-            for (int i = 0; i < tensorInput.shape[0]; i++)
-            {
-                ticTacToe.PrintBoard(tensorInput[i]);
-                Tensor neutralState = ticTacToe.ChangePerspective(tensorInput[i], -1);
-                Tuple<Tensor, Tensor> modelOutput = model.forward(encoder.encode(neutralState).unsqueeze(0));
-                int action = torch.argmax(torch.softmax(modelOutput.Item1, 1)).ToInt32();
-                double value = modelOutput.Item2.ToDouble();
-                if (action == output[i]) possitive++;
-                ticTacToe.PrintBoard(ticTacToe.GetNextState(tensorInput[i], action, -1));
-                Console.WriteLine("Value: {0}", value);
-            }
-            Console.WriteLine("Match: {0}", possitive);
+            Boards.AddRange(other.Boards);
+            Probs.AddRange(other.Probs);
+            Values.AddRange(other.Values);
         }
     }
-    /// <summary>Parallel self-play training loop (trains on many games per batch).</summary>
-    public class AlphaZeroParallel
+
+    /// <summary>Shared training/optimisation logic for the sequential and parallel variants.</summary>
+    public abstract class AlphaZeroBase
     {
-        ResNet model;
-        Adam optimizer;
-        Game game;
-        AlphaZeroConfig config;
-        NNMCTSParallel nnmcts;
-        Encoder encoder;
-        StringBuilder sb = new StringBuilder();
-        public AlphaZeroParallel(ResNet model, Adam optimizer, Encoder encoder, Game game, AlphaZeroConfig config)
+        protected readonly ResNet model;
+        protected readonly Adam optimizer;
+        protected readonly Game game;
+        protected readonly AlphaZeroConfig config;
+        protected readonly Encoder encoder;
+
+        protected AlphaZeroBase(ResNet model, Adam optimizer, Encoder encoder, Game game, AlphaZeroConfig config)
         {
             this.model = model;
             this.optimizer = optimizer;
+            this.encoder = encoder;
             this.game = game;
             this.config = config;
-            this.encoder = encoder;
-            this.nnmcts = new NNMCTSParallel(game, config, model, encoder);
         }
 
+        /// <summary>Plays out games and returns the positions gathered.</summary>
+        protected abstract TrainingData SelfPlay();
 
-        public bool AllGameTerminated(SPG[] spgs)
+        /// <summary>How many times <see cref="SelfPlay"/> is called per training iteration.</summary>
+        protected abstract int SelfPlayCallsPerIteration { get; }
+
+        /// <summary>Raises probabilities to 1/temperature, flattening (>1) or sharpening (&lt;1) them.</summary>
+        protected static double[] ApplyTemperature(double[] probs, double temperature)
         {
-            foreach(SPG game in spgs)
+            double power = 1.0 / temperature;
+            double[] result = new double[probs.Length];
+            for (int i = 0; i < probs.Length; i++)
             {
-                if (game.Terminated==false)
-                {
-                    return false;
-                }
+                result[i] = Math.Pow(probs[i], power);
             }
-            return true;
+            return result;
         }
 
-        public int CountNotTerminatedGames(SPG[] spgs)
+        /// <summary>Visit-count distribution over actions at a search root.</summary>
+        protected double[] GetActionProbs(NNNode root)
         {
-            int count = 0;
-            foreach(SPG game in spgs)
+            double[] probs = new double[game.ActionSize];
+            double total = 0;
+            foreach (NNNode child in root.Children)
             {
-                if(game.Terminated==false)
-                {
-                    count++;
-                }
+                probs[child.ActionTaken] = child.VisitCount;
+                total += child.VisitCount;
             }
-            return count;
+            if (total > 0)
+            {
+                for (int i = 0; i < probs.Length; i++) probs[i] /= total;
+            }
+            return probs;
         }
-        public Tuple<torch.Tensor, torch.Tensor, torch.Tensor> SelfPlay()
+
+        /// <summary>One pass over the data: shuffle, then fit policy (cross-entropy) and value (MSE).</summary>
+        public void Train(TrainingData data)
         {
+            int n = data.Count;
+            if (n == 0) return;
 
-            int player = 1;
-            bool terminated;
-            int value;
-            torch.Tensor[] statesMemory = new Tensor[game.ActionSize*config.NumParallelGames];
-            torch.Tensor[] probsMemory = new Tensor[game.ActionSize * config.NumParallelGames];
-            int[] valueMemory = new int[game.ActionSize * config.NumParallelGames];
-            torch.Tensor temperatureActionProbs;
-            SPG[] spgs = new SPG[config.NumParallelGames];
-            for (int i = 0; i<config.NumParallelGames;i++)
+            int[] order = Enumerable.Range(0, n).ToArray();
+            for (int i = n - 1; i > 0; i--)      // Fisher-Yates shuffle
             {
-                spgs[i] = new SPG(game);
+                int j = Random.Shared.Next(i + 1);
+                (order[i], order[j]) = (order[j], order[i]);
             }
-            torch.Tensor actions = torch.arange(game.ActionSize);
-            int index = 0;
-            while (!AllGameTerminated(spgs))
-            {
-                Tensor[] temp = new Tensor[config.NumParallelGames];
-                for (int i = 0; i < config.NumParallelGames; i++)
-                {
-                    temp[i] = spgs[i].State;
-                }
-                Tensor states = torch.stack(temp);
-                torch.Tensor neutralStates = game.ChangePerspective(states, player);
-                nnmcts.Search(neutralStates, spgs);
 
-                for (int i = 0; i < spgs.Length; i++)
+            int actions = game.ActionSize;
+            float lastPolicyLoss = 0, lastValueLoss = 0, lastLoss = 0;
+
+            for (int start = 0; start < n; start += config.BatchSize)
+            {
+                int size = Math.Min(config.BatchSize, n - start);
+
+                int[][] boards = new int[size][];
+                float[] flatPolicy = new float[size * actions];
+                float[] values = new float[size];
+
+                for (int k = 0; k < size; k++)
                 {
-                    if (spgs[i].Terminated == false)
+                    int idx = order[start + k];
+                    boards[k] = data.Boards[idx];
+                    double[] p = data.Probs[idx];
+                    for (int a = 0; a < actions; a++)
                     {
-                        SPG spg = spgs[i];
-                        Tensor actionProbs = torch.zeros(game.ActionSize);
-                        foreach (NNNode child in spg.Root!.Children)
-                        {
-                            actionProbs[child.ActionTaken] = child.VisitCount;
-                        }
-                        actionProbs /= actionProbs.sum();
-
-                        spg.AddEntry(encoder.encode(spg.Root!.State), actionProbs, player);
-
-                        temperatureActionProbs = actionProbs.pow((1 / config.Temperature));
-                        int action = actions[torch.distributions.Categorical(temperatureActionProbs).sample(new torch.Size(1))].ToInt16();
-                        spg.State = game.GetNextState(spg.State, action, player);
-                        terminated = game.GetTerminated(spg.State, action);
-                        value = game.GetValue();
-                        if (terminated)
-                        {
-                            spg.Terminated = true;
-                            Tensor[] gameStates = spg.GetStates();
-                            Tensor[] gameProbs = spg.GetProbs();
-                            int[] gamePlayers = spg.GetPlayers();
-                            for(int j = 0; j<gamePlayers.Length; j++)
-                            {
-                                statesMemory[index] = gameStates[j];
-                                probsMemory[index] = gameProbs[j];
-                                if (gamePlayers[j] == player)
-                                {
-                                    valueMemory[index] = value;
-                                }
-                                else
-                                {
-                                    valueMemory[index] = game.GetOpponentValue(value);
-                                }
-                                index++;
-                            }
-                        }
+                        flatPolicy[k * actions + a] = (float)p[a];
                     }
+                    values[k] = data.Values[idx];
                 }
-                player = game.GetOpponent(player);
-            }
-            Tensor returnStatesMemory = torch.stack(statesMemory.Take<Tensor>(index).ToArray<Tensor>());
-            Tensor returnProbsMemory = torch.stack(probsMemory.Take<Tensor>(index).ToArray<Tensor>());
-            Tensor returnValueMemory = tensor(valueMemory.Take<int>(index).ToArray<int>());
-            return new Tuple<torch.Tensor, torch.Tensor, torch.Tensor>(returnStatesMemory, returnProbsMemory, returnValueMemory);
-        }
-        public void Train(torch.Tensor statesMemory, torch.Tensor probsMemory, torch.Tensor valueMemory)
-        {
-            torch.Tensor shuffle = torch.randperm(statesMemory.size(0));
-            torch.Tensor states = statesMemory[shuffle].to(model.Device);
-            torch.Tensor policyTarget = probsMemory[shuffle].to(model.Device);
-            torch.Tensor valueTarget = valueMemory[shuffle].to(model.Device);
-            torch.Tensor batchStates;
-            torch.Tensor batchPolicyTarget;
-            torch.Tensor batchValueTarget;
-            torch.Tensor loss = torch.zeros(1);
-            torch.Tensor policyLoss = torch.zeros(1);
-            torch.Tensor valueLoss = torch.zeros(1);
-            for (int i = 0; i < valueTarget.size(0); i += config.BatchSize)
-            {
-                long start = i;
-                long end = Math.Min(valueTarget.size(0) - i, config.BatchSize);
-                batchStates = states.slice(0, start, start + end, 1);
-                batchPolicyTarget = policyTarget.slice(0, start, start + end, 1);
-                batchValueTarget = valueTarget.slice(0, start, start + end, 1);
 
-                batchValueTarget = batchValueTarget.reshape(-1, 1);
-                batchValueTarget = batchValueTarget.type(torch.ScalarType.Float32);
-                batchPolicyTarget = batchPolicyTarget.type(torch.ScalarType.Float32);
-                batchStates = batchStates.type(torch.ScalarType.Float32);
+                using var scope = torch.NewDisposeScope();
 
-                Tuple<torch.Tensor, torch.Tensor> output = model.forward(batchStates);
-                torch.Tensor outPolicy = output.Item1;
-                torch.Tensor outValue = output.Item2;
-                policyLoss = torch.nn.functional.cross_entropy(outPolicy, batchPolicyTarget);
-                valueLoss = torch.nn.functional.mse_loss(outValue, batchValueTarget);
-                loss = policyLoss + valueLoss;
+                torch.Tensor states = encoder.Encode(boards, model.Device);
+                torch.Tensor policyTarget = torch.tensor(flatPolicy, new long[] { size, actions }).to(model.Device);
+                torch.Tensor valueTarget = torch.tensor(values, new long[] { size, 1 }).to(model.Device);
 
+                var output = model.forward(states);
+                torch.Tensor policyLoss = torch.nn.functional.cross_entropy(output.Item1, policyTarget);
+                torch.Tensor valueLoss = torch.nn.functional.mse_loss(output.Item2, valueTarget);
+                torch.Tensor loss = policyLoss + valueLoss;
 
-                model.zero_grad();
                 optimizer.zero_grad();
                 loss.backward();
                 optimizer.step();
 
+                lastPolicyLoss = policyLoss.item<float>();
+                lastValueLoss = valueLoss.item<float>();
+                lastLoss = loss.item<float>();
             }
-            Console.WriteLine("Loss policy: {0}", policyLoss.ToDouble());
-            Console.WriteLine("Loss value: {0}", valueLoss.ToDouble());
-            Console.WriteLine("Loss: {0}", loss.ToDouble());
 
+            Console.WriteLine("Loss policy: {0}", lastPolicyLoss);
+            Console.WriteLine("Loss value: {0}", lastValueLoss);
+            Console.WriteLine("Loss: {0}", lastLoss);
         }
 
+        /// <summary>The AlphaZero loop: self-play, train on the result, checkpoint, repeat.</summary>
         public void Learn(string savePath)
         {
+            Directory.CreateDirectory(savePath);
+
             for (int iteration = 0; iteration < config.NumIterations; iteration++)
             {
                 Console.WriteLine("iteration {0}", iteration);
-                torch.Tensor[] statesMemory = new Tensor[Convert.ToInt32(config.NumSelfPlayIterations / config.NumParallelGames)];
-                torch.Tensor[] probsMemory = new Tensor[Convert.ToInt32(config.NumSelfPlayIterations / config.NumParallelGames)];
-                Tensor[] valueMemory = new Tensor[Convert.ToInt32(config.NumSelfPlayIterations / config.NumParallelGames)];
-                Tuple<torch.Tensor, torch.Tensor, torch.Tensor> temp;
+
+                TrainingData data = new TrainingData();
                 model.eval();
-                for (int j = 0; j < config.NumSelfPlayIterations/config.NumParallelGames; j++)
+                for (int j = 0; j < SelfPlayCallsPerIteration; j++)
                 {
                     Console.WriteLine("Self-play {0}", j + 1);
-                    temp = SelfPlay();
-                    statesMemory[j] = temp.Item1;
-                    probsMemory[j] = temp.Item2;
-                    valueMemory[j] = temp.Item3;
+                    data.Add(SelfPlay());
                 }
-                Tensor states = torch.cat(statesMemory);
-                Tensor probs = torch.cat(probsMemory);
-                Tensor values = torch.cat(valueMemory);
+
                 model.train();
                 for (int epoch = 0; epoch < config.NumEpochs; epoch++)
                 {
                     Console.WriteLine("epoch {0}", epoch);
-                    Train(states, probs, values);
+                    Train(data);
                 }
-                sb.Append(savePath);
-                sb.Append("model_");
-                sb.Append((config.NumSelfPlayIterations * (iteration + 1)).ToString());
-                sb.Append(".dat");
-                model.save(sb.ToString());
-                sb.Clear();
+
+                string path = Path.Combine(savePath, $"model_{config.NumSelfPlayIterations * (iteration + 1)}.dat");
+                model.save(path);
             }
         }
+    }
+
+    /// <summary>Single-game self-play training loop.</summary>
+    public class AlphaZero : AlphaZeroBase
+    {
+        private readonly NNMCTS nnmcts;
+
+        public AlphaZero(ResNet model, Adam optimizer, Encoder encoder, Game game, AlphaZeroConfig config)
+            : base(model, optimizer, encoder, game, config)
+        {
+            this.nnmcts = new NNMCTS(game, config, model, encoder);
+        }
+
+        protected override int SelfPlayCallsPerIteration => config.NumSelfPlayIterations;
+
+        protected override TrainingData SelfPlay()
+        {
+            TrainingData data = new TrainingData();
+            List<int[]> boards = new();
+            List<double[]> probs = new();
+            List<int> players = new();
+
+            int[] board = game.GetInitialState();
+            int player = 1;
+
+            while (true)
+            {
+                int[] neutral = game.ChangePerspective(board, player);
+                double[] actionProbs = nnmcts.Search(neutral);
+
+                boards.Add(neutral);
+                probs.Add(actionProbs);
+                players.Add(player);
+
+                double[] temperatureProbs = ApplyTemperature(actionProbs, config.Temperature);
+                int action = Sampling.SampleFromWeights(Random.Shared, temperatureProbs);
+
+                board = game.GetNextState(board, action, player);
+
+                if (game.GetTerminated(board, action, out int outcome))
+                {
+                    // `player` made the final move, so the outcome is from their perspective.
+                    for (int i = 0; i < boards.Count; i++)
+                    {
+                        float value = players[i] == player ? outcome : -outcome;
+                        data.Add(boards[i], probs[i], value);
+                    }
+                    return data;
+                }
+                player = game.GetOpponent(player);
+            }
+        }
+
+        /// <summary>
+        /// Loads a trained model and plays a full game (network + MCTS on both sides), printing
+        /// the board after every move so it can be watched or recorded.
+        /// </summary>
+        public void Play(string modelPath, int moveDelayMs = 700)
+        {
+            model.load(modelPath);
+            model.eval();
+
+            int[] board = game.GetInitialState();
+            int player = 1;
+            game.PrintBoard(board);
+
+            while (true)
+            {
+                int[] neutral = game.ChangePerspective(board, player);
+                double[] probs = nnmcts.Search(neutral);
+
+                int action = 0;
+                for (int i = 1; i < probs.Length; i++)
+                {
+                    if (probs[i] > probs[action]) action = i;
+                }
+
+                board = game.GetNextState(board, action, player);
+                Console.WriteLine("\nPlayer {0} plays cell {1}", player == 1 ? "X" : "O", action);
+                game.PrintBoard(board);
+                Thread.Sleep(moveDelayMs);
+
+                if (game.GetTerminated(board, action, out int outcome))
+                {
+                    Console.WriteLine(outcome == 1
+                        ? $"\nPlayer {(player == 1 ? "X" : "O")} wins!"
+                        : "\nDraw!");
+                    return;
+                }
+                player = game.GetOpponent(player);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Parallel self-play training loop: plays <c>NumParallelGames</c> games at once so every
+    /// network call evaluates a full batch of positions.
+    /// </summary>
+    public class AlphaZeroParallel : AlphaZeroBase
+    {
+        private readonly NNMCTSParallel nnmcts;
+
+        public AlphaZeroParallel(ResNet model, Adam optimizer, Encoder encoder, Game game, AlphaZeroConfig config)
+            : base(model, optimizer, encoder, game, config)
+        {
+            this.nnmcts = new NNMCTSParallel(game, config, model, encoder);
+        }
+
+        protected override int SelfPlayCallsPerIteration =>
+            Math.Max(1, config.NumSelfPlayIterations / config.NumParallelGames);
+
+        protected override TrainingData SelfPlay()
+        {
+            TrainingData data = new TrainingData();
+
+            SPG[] spgs = new SPG[config.NumParallelGames];
+            for (int i = 0; i < spgs.Length; i++)
+            {
+                spgs[i] = new SPG(game);
+            }
+
+            int player = 1;
+
+            while (true)
+            {
+                // Only search games that are still running — as games finish, the batch shrinks.
+                SPG[] active = spgs.Where(s => !s.Terminated).ToArray();
+                if (active.Length == 0) break;
+
+                int[][] neutralBoards = active.Select(s => game.ChangePerspective(s.Board, player)).ToArray();
+                nnmcts.Search(neutralBoards, active);
+
+                foreach (SPG spg in active)
+                {
+                    double[] actionProbs = GetActionProbs(spg.Root!);
+                    spg.AddEntry(spg.Root!.Board, actionProbs, player);
+
+                    double[] temperatureProbs = ApplyTemperature(actionProbs, config.Temperature);
+                    int action = Sampling.SampleFromWeights(Random.Shared, temperatureProbs);
+
+                    spg.Board = game.GetNextState(spg.Board, action, player);
+
+                    if (game.GetTerminated(spg.Board, action, out int outcome))
+                    {
+                        spg.Terminated = true;
+
+                        IReadOnlyList<int[]> gameBoards = spg.GetBoards();
+                        IReadOnlyList<double[]> gameProbs = spg.GetProbs();
+                        IReadOnlyList<int> gamePlayers = spg.GetPlayers();
+
+                        for (int j = 0; j < gamePlayers.Count; j++)
+                        {
+                            float value = gamePlayers[j] == player ? outcome : -outcome;
+                            data.Add(gameBoards[j], gameProbs[j], value);
+                        }
+                    }
+                }
+                player = game.GetOpponent(player);
+            }
+            return data;
+        }
+
+        public bool AllGameTerminated(SPG[] spgs) => spgs.All(s => s.Terminated);
+
+        public int CountNotTerminatedGames(SPG[] spgs) => spgs.Count(s => !s.Terminated);
     }
 }

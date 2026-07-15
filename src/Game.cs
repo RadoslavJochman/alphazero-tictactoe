@@ -1,170 +1,203 @@
-using System.Text;
+using System;
+using System.Collections.Generic;
 using TorchSharp;
-using TorchSharp.Modules;
 using static TorchSharp.torch;
-using static TorchSharp.torch.nn;
-using static TorchSharp.torch.nn.functional;
-using static TorchSharp.TensorExtensionMethods;
 
 namespace AlphaZeroTicTacToe
 {
-    /// <summary>Rules of the 6x6 four-in-a-row game: state transitions, win/terminal checks, and perspective flips.</summary>
+    /// <summary>
+    /// Rules of the 6x6 four-in-a-row game.
+    ///
+    /// The board is a plain <c>int[36]</c> in row-major order: +1 = player X, -1 = player O,
+    /// 0 = empty. Everything here is ordinary C# — no tensors. Tensors are ~1000x slower for
+    /// 36-element boards because every index and comparison allocates and dispatches through
+    /// the native library, and this code runs millions of times per training iteration.
+    ///
+    /// All methods are pure (no shared mutable state), so they are safe to call concurrently.
+    /// </summary>
     public class Game
     {
-        const int NUMROWS = 6;
-        public int GetNUMROWS
+        public const int Rows = 6;
+        public const int Cols = 6;
+        public const int WinLength = 4;
+
+        /// <summary>Number of distinct moves (one per cell).</summary>
+        public int ActionSize => Rows * Cols;
+
+        public int GetNUMROWS => Rows;
+        public int GetNUMCOLS => Cols;
+
+        /// <summary>An empty board.</summary>
+        public int[] GetInitialState() => new int[Rows * Cols];
+
+        /// <summary>Returns a new board with <paramref name="action"/> played by <paramref name="player"/>.</summary>
+        public int[] GetNextState(int[] board, int action, int player)
         {
-            get { return NUMROWS;}
-        }
-        const int NUMCOL = 6;
-        public int GetNUMCOLS
-        {
-            get { return NUMCOL; }
-        }
-        int value = 0;
-        int actionSize = NUMROWS* NUMCOL;
-        public int ActionSize
-        {
-            get { return actionSize; }
+            int[] next = (int[])board.Clone();
+            next[action] = player;
+            return next;
         }
 
-        public torch.Tensor GetInitialState()
+        /// <summary>Mask of empty cells; <c>true</c> means the move is legal.</summary>
+        public bool[] GetValidMoves(int[] board)
         {
-            return torch.zeros(NUMROWS, NUMCOL);
+            bool[] valid = new bool[board.Length];
+            for (int i = 0; i < board.Length; i++)
+            {
+                valid[i] = board[i] == 0;
+            }
+            return valid;
         }
 
-        public torch.Tensor GetNextState(torch.Tensor state, int action, int player)
+        /// <summary>Number of empty cells.</summary>
+        public int CountValidMoves(int[] board)
         {
-            int row = action / NUMCOL;
-            int col = action % NUMCOL;
-            state[row, col] = player;
-            return state;
+            int count = 0;
+            for (int i = 0; i < board.Length; i++)
+            {
+                if (board[i] == 0) count++;
+            }
+            return count;
         }
 
-        public torch.Tensor GetValidMoves(torch.Tensor state)
-        {
-            return (state.reshape(-1) == 0);
-        }
-       
-        private bool CheckWinner(torch.Tensor state, int action)
+        // Direction vectors: horizontal, vertical, and the two diagonals.
+        private static readonly int[] DirRow = { 0, 1, 1, 1 };
+        private static readonly int[] DirCol = { 1, 0, 1, -1 };
+
+        /// <summary>
+        /// True if the piece just placed at <paramref name="action"/> completes a line of
+        /// <see cref="WinLength"/>. Only lines through that cell can be new, so we scan
+        /// outwards from it in each of the four directions.
+        /// </summary>
+        public bool CheckWinner(int[] board, int action)
         {
             if (action < 0) return false;
 
-            int row = action / NUMCOL;
-            int col = action % NUMCOL;
-            int player = state[row, col].ToInt16();
-            int[,] directions = {
-                { 1, 0 },               // Horizontal
-                { 0, 1 },               // Vertical
-                { 1, 1 },               // Diagonal (top-left to bottom-right)
-                { -1, 1 } };            // Diagonal (top-right to bottom-left)
+            int player = board[action];
+            if (player == 0) return false;
 
+            int row = action / Cols;
+            int col = action % Cols;
 
-            for (int j = 0; j<4; j++)
-                {
-                    int dx = directions[j,0];
-                    int dy = directions[j,1];
-                    int count = 0;
-                    for (int i = -3; i <= 3; i++)
-                    {
-                        int dxRow = row + i * dx;
-                        int dyCol = col + i * dy;
-
-                        if (dxRow >= 0 && dxRow < NUMROWS && dyCol >= 0 && dyCol < NUMCOL && state[dxRow, dyCol].eq(player).ToBoolean())
-                    {
-                            count++;
-                            if (count == 4)
-                            {
-                            return true;
-                            }
-                        }
-                        else
-                        {
-                            count = 0;
-                        }
-                    }
-                }
+            for (int d = 0; d < 4; d++)
+            {
+                int count = 1;                       // the piece we just placed
+                count += CountInDirection(board, row, col, DirRow[d], DirCol[d], player);
+                count += CountInDirection(board, row, col, -DirRow[d], -DirCol[d], player);
+                if (count >= WinLength) return true;
+            }
             return false;
         }
 
-        public bool GetTerminated(torch.Tensor state, int action)
+        /// <summary>Counts consecutive <paramref name="player"/> pieces walking away from (row, col).</summary>
+        private static int CountInDirection(int[] board, int row, int col, int dRow, int dCol, int player)
         {
-            if (CheckWinner(state, action)==true)
+            int count = 0;
+            int r = row + dRow;
+            int c = col + dCol;
+            while (r >= 0 && r < Rows && c >= 0 && c < Cols && board[r * Cols + c] == player)
             {
-                value = 1; //game ends with a winner
+                count++;
+                r += dRow;
+                c += dCol;
+            }
+            return count;
+        }
+
+        /// <summary>
+        /// Whether the game has ended after <paramref name="action"/>.
+        /// <paramref name="value"/> is 1 if that move won, 0 for a draw or an unfinished game.
+        /// </summary>
+        public bool GetTerminated(int[] board, int action, out int value)
+        {
+            if (CheckWinner(board, action))
+            {
+                value = 1;
                 return true;
             }
-            if (GetValidMoves(state).sum().ToInt16()==0)
+            if (CountValidMoves(board) == 0)
             {
-                value = 0;  //draw
+                value = 0;      // draw
                 return true;
             }
-            value = 0; //not terminated
+            value = 0;
             return false;
         }
 
-        public int GetValue()
+        public int GetOpponent(int player) => -player;
+
+        public int GetOpponentValue(int value) => -value;
+
+        /// <summary>
+        /// Returns the board as seen by <paramref name="player"/>, i.e. with that player's
+        /// pieces as +1. Search always works in the "side to move is +1" frame.
+        /// </summary>
+        public int[] ChangePerspective(int[] board, int player)
         {
-            return value;
+            int[] flipped = new int[board.Length];
+            for (int i = 0; i < board.Length; i++)
+            {
+                flipped[i] = board[i] * player;
+            }
+            return flipped;
         }
 
-        public int GetOpponent(int player)
-        {
-            return -player;
-        }
-
-        public int GetOpponentValue(int values)
-        {
-            return -values;
-        }
-
-        public torch.Tensor ChangePerspective (torch.Tensor state, int player)
-        {
-            return player * state;
-        }
-
-        public virtual void PrintBoard(torch.Tensor state)
+        public void PrintBoard(int[] board)
         {
             Console.WriteLine();
             Console.Write("  ");
-            for (int i = 0; i < NUMCOL; i++) Console.Write("{0} ", i);
+            for (int c = 0; c < Cols; c++) Console.Write("{0} ", c);
             Console.WriteLine();
-            for (int i = 0; i < NUMROWS; i++)
+
+            for (int r = 0; r < Rows; r++)
             {
-                Console.Write("{0} ", i);
-                for (int j = 0; j < NUMCOL; j++)
+                Console.Write("{0} ", r);
+                for (int c = 0; c < Cols; c++)
                 {
-                    if (state[i, j].ToInt16() == 1)
-                    {
-                        Console.Write("X ");
-                    }
-                    else if (state[i, j].ToInt16() == -1)
-                    {
-                        Console.Write("O ");
-                    }
-                    else
-                    {
-                        Console.Write(". ");
-                    }
+                    int cell = board[r * Cols + c];
+                    Console.Write(cell == 1 ? "X " : cell == -1 ? "O " : ". ");
                 }
-                System.Console.WriteLine();
+                Console.WriteLine();
             }
         }
     }
-    /// <summary>Encodes a board into three planes (opponent / empty / current player) for the network.</summary>
+
+    /// <summary>
+    /// Turns boards into network input: three planes (opponent / empty / current player).
+    ///
+    /// This is the single place where boards become tensors. It encodes a whole batch into one
+    /// contiguous buffer and makes exactly one tensor, so the GPU gets one transfer per network
+    /// call instead of one per board.
+    /// </summary>
     public class Encoder
     {
-        public torch.Tensor encode(torch.Tensor state)
+        private const int Planes = 3;
+
+        /// <summary>Encodes a batch of boards into a <c>[N, 3, 6, 6]</c> float tensor on <paramref name="device"/>.</summary>
+        public torch.Tensor Encode(IReadOnlyList<int[]> boards, torch.Device device)
         {
+            int n = boards.Count;
+            int cells = Game.Rows * Game.Cols;
+            float[] data = new float[n * Planes * cells];
 
-            torch.Tensor encoded = torch.stack(new torch.Tensor[] { state == -1, state == 0, state == 1}).type(torch.ScalarType.Float32);
-            
-
-            if (state.shape.Length == 3)
+            for (int b = 0; b < n; b++)
             {
-                encoded = torch.swapaxes(encoded,0, 1);
+                int[] board = boards[b];
+                int baseIndex = b * Planes * cells;
+                for (int i = 0; i < cells; i++)
+                {
+                    int cell = board[i];
+                    // plane 0: opponent, plane 1: empty, plane 2: current player
+                    if (cell == -1) data[baseIndex + i] = 1f;
+                    else if (cell == 0) data[baseIndex + cells + i] = 1f;
+                    else data[baseIndex + 2 * cells + i] = 1f;
+                }
             }
-            return encoded;
+
+            return torch.tensor(data, new long[] { n, Planes, Game.Rows, Game.Cols }).to(device);
         }
+
+        /// <summary>Encodes a single board into a <c>[1, 3, 6, 6]</c> tensor.</summary>
+        public torch.Tensor Encode(int[] board, torch.Device device) => Encode(new[] { board }, device);
     }
 }
