@@ -208,7 +208,7 @@ namespace AlphaZeroTicTacToe
             }
         }
     }
-
+	
     /// <summary>Single-game self-play training loop.</summary>
     public class AlphaZero : AlphaZeroBase
     {
@@ -329,7 +329,7 @@ namespace AlphaZeroTicTacToe
             }
 
             int player = 1;
-
+	    int moveCount = 0;
             while (true)
             {
                 // Only search games that are still running — as games finish, the batch shrinks.
@@ -344,11 +344,12 @@ namespace AlphaZeroTicTacToe
                     double[] actionProbs = GetActionProbs(spg.Root!);
                     spg.AddEntry(spg.Root!.Board, actionProbs, player);
 
-                    double[] temperatureProbs = ApplyTemperature(actionProbs, config.Temperature);
-                    int action = Sampling.SampleFromWeights(Random.Shared, temperatureProbs);
-
+		    double currentTemp = (moveCount < 8) ? config.Temperature : 0.01; //drop temperature in the later stage of the game
+        	    double[] temperatureProbs = ApplyTemperature(actionProbs, currentTemp);
+		    int action = Sampling.SampleFromWeights(Random.Shared, temperatureProbs);
+		    
                     spg.Board = game.GetNextState(spg.Board, action, player);
-
+		    
                     if (game.GetTerminated(spg.Board, action, out int outcome))
                     {
                         spg.Terminated = true;
@@ -365,6 +366,8 @@ namespace AlphaZeroTicTacToe
                     }
                 }
                 player = game.GetOpponent(player);
+                moveCount++;
+                
             }
             return data;
         }
