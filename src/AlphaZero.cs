@@ -44,14 +44,16 @@ namespace AlphaZeroTicTacToe
     {
         protected readonly ResNet model;
         protected readonly Adam optimizer;
+        protected readonly torch.optim.lr_scheduler.LRScheduler scheduler;
         protected readonly Game game;
         protected readonly AlphaZeroConfig config;
         protected readonly Encoder encoder;
 
-        protected AlphaZeroBase(ResNet model, Adam optimizer, Encoder encoder, Game game, AlphaZeroConfig config)
+        protected AlphaZeroBase(ResNet model, Adam optimizer,torch.optim.lr_scheduler.LRScheduler scheduler, Encoder encoder, Game game, AlphaZeroConfig config)
         {
             this.model = model;
             this.optimizer = optimizer;
+            this.scheduler = scheduler;
             this.encoder = encoder;
             this.game = game;
             this.config = config;
@@ -158,17 +160,39 @@ namespace AlphaZeroTicTacToe
         {
             Directory.CreateDirectory(savePath);
 
+            // Replay buffer holding the last N iterations of self-play. Training on only the
+            // newest games makes each iteration overfit a small, freshly-generated sample and
+            // partially forget the previous one; mixing in recent history keeps the value
+            // targets stable and stops rare tactical positions from vanishing after one round.
+            // Game outcomes are ground truth, so older entries stay valid targets — only their
+            // policy distributions are slightly stale, which is the intended trade.
+            Queue<TrainingData> replayBuffer = new();
+
             for (int iteration = 0; iteration < config.NumIterations; iteration++)
             {
                 Console.WriteLine("iteration {0}", iteration);
 
-                TrainingData data = new TrainingData();
+                TrainingData fresh = new TrainingData();
                 model.eval();
                 for (int j = 0; j < SelfPlayCallsPerIteration; j++)
                 {
                     Console.WriteLine("Self-play {0}", j + 1);
-                    data.Add(SelfPlay());
+                    fresh.Add(SelfPlay());
                 }
+
+                replayBuffer.Enqueue(fresh);
+                while (replayBuffer.Count > config.ReplayBufferIterations)
+                {
+                    replayBuffer.Dequeue();
+                }
+
+                TrainingData data = new TrainingData();
+                foreach (TrainingData batch in replayBuffer)
+                {
+                    data.Add(batch);
+                }
+                Console.WriteLine("training on {0} positions ({1} fresh) from {2} iteration(s)",
+                                  data.Count, fresh.Count, replayBuffer.Count);
 
                 model.train();
                 for (int epoch = 0; epoch < config.NumEpochs; epoch++)
@@ -176,6 +200,8 @@ namespace AlphaZeroTicTacToe
                     Console.WriteLine("epoch {0}", epoch);
                     Train(data);
                 }
+                scheduler.step();
+                Console.WriteLine("Current LR: {0}", string.Join(",", scheduler.get_last_lr()));
 
                 string path = Path.Combine(savePath, $"model_{config.NumSelfPlayIterations * (iteration + 1)}.dat");
                 model.save(path);
@@ -188,8 +214,8 @@ namespace AlphaZeroTicTacToe
     {
         private readonly NNMCTS nnmcts;
 
-        public AlphaZero(ResNet model, Adam optimizer, Encoder encoder, Game game, AlphaZeroConfig config)
-            : base(model, optimizer, encoder, game, config)
+        public AlphaZero(ResNet model, Adam optimizer,torch.optim.lr_scheduler.LRScheduler scheduler, Encoder encoder, Game game, AlphaZeroConfig config)
+            : base(model, optimizer,scheduler, encoder, game, config)
         {
             this.nnmcts = new NNMCTS(game, config, model, encoder);
         }
@@ -283,8 +309,8 @@ namespace AlphaZeroTicTacToe
     {
         private readonly NNMCTSParallel nnmcts;
 
-        public AlphaZeroParallel(ResNet model, Adam optimizer, Encoder encoder, Game game, AlphaZeroConfig config)
-            : base(model, optimizer, encoder, game, config)
+        public AlphaZeroParallel(ResNet model, Adam optimizer, torch.optim.lr_scheduler.LRScheduler scheduler, Encoder encoder, Game game, AlphaZeroConfig config)
+            : base(model, optimizer, scheduler, encoder, game, config)
         {
             this.nnmcts = new NNMCTSParallel(game, config, model, encoder);
         }
