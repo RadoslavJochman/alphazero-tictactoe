@@ -7,7 +7,12 @@ using static TorchSharp.torch.optim;
 
 namespace AlphaZeroTicTacToe
 {
-    /// <summary>Entry point: trains AlphaZero, or replays a trained model with `play`.</summary>
+    /// <summary>
+    /// Entry point.
+    ///   (no args)                       train
+    ///   play &lt;model.dat&gt;               watch the model play itself
+    ///   play-human &lt;model.dat&gt; [x|o]    play against the model (default: you are O)
+    /// </summary>
     internal class Program
     {
         static void Main(string[] args)
@@ -24,11 +29,22 @@ namespace AlphaZeroTicTacToe
             var scheduler = lr_scheduler.ExponentialLR(optimizer, gamma: config.LearningRateDecay);
             Encoder encoder = new Encoder();
 
-            // `play <model.dat>` watches a trained model play itself instead of training.
-            if (args.Length > 0 && args[0] == "play")
+            string mode = args.Length > 0 ? args[0] : "train";
+            string modelPath = args.Length > 1 ? args[1] : "models/model_best.dat";
+
+            if (mode == "play")
             {
-                string modelPath = args.Length > 1 ? args[1] : "models/model_best.dat";
                 new AlphaZero(model, optimizer, scheduler, encoder, game, config).Play(modelPath);
+                return;
+            }
+
+            if (mode == "play-human")
+            {
+                // Default: the human is O and replies to the model's opening, which is when the
+                // pie-rule swap is on offer.
+                int humanPlayer = args.Length > 2 && args[2].ToLowerInvariant() == "x" ? 1 : -1;
+                new AlphaZero(model, optimizer, scheduler, encoder, game, config)
+                    .PlayAgainstHuman(modelPath, humanPlayer);
                 return;
             }
 

@@ -288,6 +288,119 @@ namespace AlphaZeroTicTacToe
         }
 
         /// <summary>
+        /// Play against the trained model from the console. Moves are entered as "x y" —
+        /// column then row, both 0-based — or "swap" when the pie rule is on offer.
+        /// </summary>
+        /// <param name="humanPlayer">+1 to play as X (first), -1 to play as O (second).</param>
+        public void PlayAgainstHuman(string modelPath, int humanPlayer)
+        {
+            model.load(modelPath);
+            model.eval();
+
+            GameState state = game.GetInitialState();
+            int player = 1;
+
+            Console.WriteLine();
+            Console.WriteLine("You are {0}.  Enter moves as \"x y\" (column then row, 0-{1}).",
+                              humanPlayer == 1 ? "X and move first" : "O and move second",
+                              Game.Cols - 1);
+            Console.WriteLine("Get {0} in a row to win.", Game.WinLength);
+            game.PrintBoard(state);
+
+            while (true)
+            {
+                int action;
+                bool humanTurn = player == humanPlayer;
+
+                if (humanTurn)
+                {
+                    action = ReadHumanMove(state);
+                }
+                else
+                {
+                    Console.WriteLine("\nThinking...");
+                    GameState neutral = game.ChangePerspective(state, player);
+                    double[] probs = nnmcts.Search(neutral);
+                    action = 0;
+                    for (int i = 1; i < probs.Length; i++)
+                    {
+                        if (probs[i] > probs[action]) action = i;
+                    }
+                }
+
+                state = game.GetNextState(state, action, player);
+
+                string who = humanTurn ? "You" : "Model";
+                string mark = player == 1 ? "X" : "O";
+                Console.WriteLine(action == game.SwapAction
+                    ? $"\n{who} ({mark}) invoked the PIE RULE and swapped!"
+                    : $"\n{who} ({mark}) played x={action % Game.Cols} y={action / Game.Cols}");
+
+                game.PrintBoard(state);
+
+                if (game.GetTerminated(state, action, out int outcome))
+                {
+                    if (outcome == 1)
+                    {
+                        Console.WriteLine(humanTurn ? "\nYou win!" : "\nThe model wins.");
+                    }
+                    else
+                    {
+                        Console.WriteLine("\nDraw - the board is full.");
+                    }
+                    return;
+                }
+                player = game.GetOpponent(player);
+            }
+        }
+
+        /// <summary>Prompts until the person enters a legal move, then returns it as an action index.</summary>
+        private int ReadHumanMove(GameState state)
+        {
+            bool[] valid = game.GetValidMoves(state);
+            bool swapOffered = valid[game.SwapAction];
+
+            while (true)
+            {
+                Console.Write(swapOffered
+                    ? "\nYour move (\"x y\", or \"swap\" to take over the opening stone): "
+                    : "\nYour move (\"x y\"): ");
+
+                string? line = Console.ReadLine();
+                if (line == null) Environment.Exit(0);       // stdin closed / Ctrl-D
+                line = line.Trim().ToLowerInvariant();
+
+                if (line == "swap")
+                {
+                    if (swapOffered) return game.SwapAction;
+                    Console.WriteLine("The swap is only offered as a reply to the opening move, and only once.");
+                    continue;
+                }
+
+                string[] parts = line.Split(new[] { ' ', ',' }, StringSplitOptions.RemoveEmptyEntries);
+                if (parts.Length != 2 || !int.TryParse(parts[0], out int x) || !int.TryParse(parts[1], out int y))
+                {
+                    Console.WriteLine("Enter two numbers, e.g. \"3 4\" for column 3, row 4.");
+                    continue;
+                }
+
+                if (x < 0 || x >= Game.Cols || y < 0 || y >= Game.Rows)
+                {
+                    Console.WriteLine($"Coordinates must be between 0 and {Game.Cols - 1}.");
+                    continue;
+                }
+
+                int action = y * Game.Cols + x;
+                if (!valid[action])
+                {
+                    Console.WriteLine("That square is already taken.");
+                    continue;
+                }
+                return action;
+            }
+        }
+
+        /// <summary>
         /// Loads a trained model and plays a full game (network + MCTS on both sides), printing
         /// the board after every move so it can be watched or recorded.
         /// </summary>
