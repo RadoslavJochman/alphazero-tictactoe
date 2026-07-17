@@ -10,30 +10,30 @@ using static TorchSharp.torch;
 namespace AlphaZeroTicTacToe
 {
     /// <summary>
-    /// Self-play training examples: a board, the MCTS visit-count distribution to imitate, and
-    /// the eventual game outcome from that position's point of view.
+    /// Self-play training examples: a position, the MCTS visit-count distribution to imitate,
+    /// and the eventual game outcome from that position's point of view.
     ///
-    /// Boards are kept as plain arrays and only encoded into tensors at training time, in
+    /// Positions are kept as plain boards and only encoded into tensors at training time, in
     /// batches — storing pre-encoded tensors costs ~100x the memory for no benefit.
     /// </summary>
     public class TrainingData
     {
-        public List<int[]> Boards { get; } = new();
+        public List<GameState> States { get; } = new();
         public List<double[]> Probs { get; } = new();
         public List<float> Values { get; } = new();
 
-        public int Count => Boards.Count;
+        public int Count => States.Count;
 
-        public void Add(int[] board, double[] probs, float value)
+        public void Add(GameState state, double[] probs, float value)
         {
-            Boards.Add(board);
+            States.Add(state);
             Probs.Add(probs);
             Values.Add(value);
         }
 
         public void Add(TrainingData other)
         {
-            Boards.AddRange(other.Boards);
+            States.AddRange(other.States);
             Probs.AddRange(other.Probs);
             Values.AddRange(other.Values);
         }
@@ -49,7 +49,8 @@ namespace AlphaZeroTicTacToe
         protected readonly AlphaZeroConfig config;
         protected readonly Encoder encoder;
 
-        protected AlphaZeroBase(ResNet model, Adam optimizer,torch.optim.lr_scheduler.LRScheduler scheduler, Encoder encoder, Game game, AlphaZeroConfig config)
+        protected AlphaZeroBase(ResNet model, Adam optimizer, torch.optim.lr_scheduler.LRScheduler scheduler,
+                                Encoder encoder, Game game, AlphaZeroConfig config)
         {
             this.model = model;
             this.optimizer = optimizer;
@@ -65,9 +66,27 @@ namespace AlphaZeroTicTacToe
         /// <summary>How many times <see cref="SelfPlay"/> is called per training iteration.</summary>
         protected abstract int SelfPlayCallsPerIteration { get; }
 
-        /// <summary>Raises probabilities to 1/temperature, flattening (>1) or sharpening (&lt;1) them.</summary>
+        /// <summary>
+        /// Reweights visit counts before sampling a self-play move. A temperature of 1 samples in
+        /// proportion to visits; near zero it becomes "always play the best move".
+        /// </summary>
         protected static double[] ApplyTemperature(double[] probs, double temperature)
         {
+            // Treat a near-zero temperature as an explicit argmax. Computing it as pow(p, 1/T)
+            // with T = 0.01 means raising to the hundredth power, which only avoids underflowing
+            // to all-zeros by luck.
+            if (temperature <= 0.02)
+            {
+                double[] greedy = new double[probs.Length];
+                int best = 0;
+                for (int i = 1; i < probs.Length; i++)
+                {
+                    if (probs[i] > probs[best]) best = i;
+                }
+                greedy[best] = 1;
+                return greedy;
+            }
+
             double power = 1.0 / temperature;
             double[] result = new double[probs.Length];
             for (int i = 0; i < probs.Length; i++)
@@ -76,6 +95,10 @@ namespace AlphaZeroTicTacToe
             }
             return result;
         }
+
+        /// <summary>Temperature for a given ply: exploratory in the opening, greedy afterwards.</summary>
+        protected double TemperatureForMove(int moveCount) =>
+            moveCount < config.TemperatureMoves ? config.Temperature : 0.0;
 
         /// <summary>Visit-count distribution over actions at a search root.</summary>
         protected double[] GetActionProbs(NNNode root)
@@ -114,14 +137,14 @@ namespace AlphaZeroTicTacToe
             {
                 int size = Math.Min(config.BatchSize, n - start);
 
-                int[][] boards = new int[size][];
+                GameState[] states = new GameState[size];
                 float[] flatPolicy = new float[size * actions];
                 float[] values = new float[size];
 
                 for (int k = 0; k < size; k++)
                 {
                     int idx = order[start + k];
-                    boards[k] = data.Boards[idx];
+                    states[k] = data.States[idx];
                     double[] p = data.Probs[idx];
                     for (int a = 0; a < actions; a++)
                     {
@@ -132,11 +155,11 @@ namespace AlphaZeroTicTacToe
 
                 using var scope = torch.NewDisposeScope();
 
-                torch.Tensor states = encoder.Encode(boards, model.Device);
+                torch.Tensor input = encoder.Encode(states, model.Device);
                 torch.Tensor policyTarget = torch.tensor(flatPolicy, new long[] { size, actions }).to(model.Device);
                 torch.Tensor valueTarget = torch.tensor(values, new long[] { size, 1 }).to(model.Device);
 
-                var output = model.forward(states);
+                var output = model.forward(input);
                 torch.Tensor policyLoss = torch.nn.functional.cross_entropy(output.Item1, policyTarget);
                 torch.Tensor valueLoss = torch.nn.functional.mse_loss(output.Item2, valueTarget);
                 torch.Tensor loss = policyLoss + valueLoss;
@@ -200,6 +223,7 @@ namespace AlphaZeroTicTacToe
                     Console.WriteLine("epoch {0}", epoch);
                     Train(data);
                 }
+
                 scheduler.step();
                 Console.WriteLine("Current LR: {0}", string.Join(",", scheduler.get_last_lr()));
 
@@ -208,14 +232,15 @@ namespace AlphaZeroTicTacToe
             }
         }
     }
-	
+
     /// <summary>Single-game self-play training loop.</summary>
     public class AlphaZero : AlphaZeroBase
     {
         private readonly NNMCTS nnmcts;
 
-        public AlphaZero(ResNet model, Adam optimizer,torch.optim.lr_scheduler.LRScheduler scheduler, Encoder encoder, Game game, AlphaZeroConfig config)
-            : base(model, optimizer,scheduler, encoder, game, config)
+        public AlphaZero(ResNet model, Adam optimizer, torch.optim.lr_scheduler.LRScheduler scheduler,
+                         Encoder encoder, Game game, AlphaZeroConfig config)
+            : base(model, optimizer, scheduler, encoder, game, config)
         {
             this.nnmcts = new NNMCTS(game, config, model, encoder);
         }
@@ -225,38 +250,40 @@ namespace AlphaZeroTicTacToe
         protected override TrainingData SelfPlay()
         {
             TrainingData data = new TrainingData();
-            List<int[]> boards = new();
+            List<GameState> states = new();
             List<double[]> probs = new();
             List<int> players = new();
 
-            int[] board = game.GetInitialState();
+            GameState state = game.GetInitialState();
             int player = 1;
+            int moveCount = 0;
 
             while (true)
             {
-                int[] neutral = game.ChangePerspective(board, player);
+                GameState neutral = game.ChangePerspective(state, player);
                 double[] actionProbs = nnmcts.Search(neutral);
 
-                boards.Add(neutral);
+                states.Add(neutral);
                 probs.Add(actionProbs);
                 players.Add(player);
 
-                double[] temperatureProbs = ApplyTemperature(actionProbs, config.Temperature);
+                double[] temperatureProbs = ApplyTemperature(actionProbs, TemperatureForMove(moveCount));
                 int action = Sampling.SampleFromWeights(Random.Shared, temperatureProbs);
 
-                board = game.GetNextState(board, action, player);
+                state = game.GetNextState(state, action, player);
 
-                if (game.GetTerminated(board, action, out int outcome))
+                if (game.GetTerminated(state, action, out int outcome))
                 {
                     // `player` made the final move, so the outcome is from their perspective.
-                    for (int i = 0; i < boards.Count; i++)
+                    for (int i = 0; i < states.Count; i++)
                     {
                         float value = players[i] == player ? outcome : -outcome;
-                        data.Add(boards[i], probs[i], value);
+                        data.Add(states[i], probs[i], value);
                     }
                     return data;
                 }
                 player = game.GetOpponent(player);
+                moveCount++;
             }
         }
 
@@ -269,13 +296,13 @@ namespace AlphaZeroTicTacToe
             model.load(modelPath);
             model.eval();
 
-            int[] board = game.GetInitialState();
+            GameState state = game.GetInitialState();
             int player = 1;
-            game.PrintBoard(board);
+            game.PrintBoard(state);
 
             while (true)
             {
-                int[] neutral = game.ChangePerspective(board, player);
+                GameState neutral = game.ChangePerspective(state, player);
                 double[] probs = nnmcts.Search(neutral);
 
                 int action = 0;
@@ -284,12 +311,16 @@ namespace AlphaZeroTicTacToe
                     if (probs[i] > probs[action]) action = i;
                 }
 
-                board = game.GetNextState(board, action, player);
-                Console.WriteLine("\nPlayer {0} plays cell {1}", player == 1 ? "X" : "O", action);
-                game.PrintBoard(board);
+                state = game.GetNextState(state, action, player);
+
+                Console.WriteLine(action == game.SwapAction
+                    ? $"\nPlayer {(player == 1 ? "X" : "O")} invokes the PIE RULE and SWAPS!"
+                    : $"\nPlayer {(player == 1 ? "X" : "O")} plays cell {action} (row {action / Game.Cols}, col {action % Game.Cols})");
+
+                game.PrintBoard(state);
                 Thread.Sleep(moveDelayMs);
 
-                if (game.GetTerminated(board, action, out int outcome))
+                if (game.GetTerminated(state, action, out int outcome))
                 {
                     Console.WriteLine(outcome == 1
                         ? $"\nPlayer {(player == 1 ? "X" : "O")} wins!"
@@ -309,7 +340,8 @@ namespace AlphaZeroTicTacToe
     {
         private readonly NNMCTSParallel nnmcts;
 
-        public AlphaZeroParallel(ResNet model, Adam optimizer, torch.optim.lr_scheduler.LRScheduler scheduler, Encoder encoder, Game game, AlphaZeroConfig config)
+        public AlphaZeroParallel(ResNet model, Adam optimizer, torch.optim.lr_scheduler.LRScheduler scheduler,
+                                 Encoder encoder, Game game, AlphaZeroConfig config)
             : base(model, optimizer, scheduler, encoder, game, config)
         {
             this.nnmcts = new NNMCTSParallel(game, config, model, encoder);
@@ -329,45 +361,46 @@ namespace AlphaZeroTicTacToe
             }
 
             int player = 1;
-	    int moveCount = 0;
+            int moveCount = 0;
+
             while (true)
             {
                 // Only search games that are still running — as games finish, the batch shrinks.
                 SPG[] active = spgs.Where(s => !s.Terminated).ToArray();
                 if (active.Length == 0) break;
 
-                int[][] neutralBoards = active.Select(s => game.ChangePerspective(s.Board, player)).ToArray();
-                nnmcts.Search(neutralBoards, active);
+                GameState[] neutralStates = active.Select(s => game.ChangePerspective(s.State, player)).ToArray();
+                nnmcts.Search(neutralStates, active);
+
+                double temperature = TemperatureForMove(moveCount);
 
                 foreach (SPG spg in active)
                 {
                     double[] actionProbs = GetActionProbs(spg.Root!);
-                    spg.AddEntry(spg.Root!.Board, actionProbs, player);
+                    spg.AddEntry(spg.Root!.State, actionProbs, player);
 
-		    double currentTemp = (moveCount < 8) ? config.Temperature : 0.01; //drop temperature in the later stage of the game
-        	    double[] temperatureProbs = ApplyTemperature(actionProbs, currentTemp);
-		    int action = Sampling.SampleFromWeights(Random.Shared, temperatureProbs);
-		    
-                    spg.Board = game.GetNextState(spg.Board, action, player);
-		    
-                    if (game.GetTerminated(spg.Board, action, out int outcome))
+                    double[] temperatureProbs = ApplyTemperature(actionProbs, temperature);
+                    int action = Sampling.SampleFromWeights(Random.Shared, temperatureProbs);
+
+                    spg.State = game.GetNextState(spg.State, action, player);
+
+                    if (game.GetTerminated(spg.State, action, out int outcome))
                     {
                         spg.Terminated = true;
 
-                        IReadOnlyList<int[]> gameBoards = spg.GetBoards();
+                        IReadOnlyList<GameState> gameStates = spg.GetStates();
                         IReadOnlyList<double[]> gameProbs = spg.GetProbs();
                         IReadOnlyList<int> gamePlayers = spg.GetPlayers();
 
                         for (int j = 0; j < gamePlayers.Count; j++)
                         {
                             float value = gamePlayers[j] == player ? outcome : -outcome;
-                            data.Add(gameBoards[j], gameProbs[j], value);
+                            data.Add(gameStates[j], gameProbs[j], value);
                         }
                     }
                 }
                 player = game.GetOpponent(player);
                 moveCount++;
-                
             }
             return data;
         }

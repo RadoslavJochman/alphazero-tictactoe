@@ -21,7 +21,7 @@ namespace AlphaZeroTicTacToe
         public ResNet(Game game, int numResBlocks, int numHidden, Device device) : base("ResNet")
         {
             this.device = device;
-            startBlock = torch.nn.Sequential(torch.nn.Conv2d(3,numHidden,kernelSize:3, padding: 1),
+            startBlock = torch.nn.Sequential(torch.nn.Conv2d(Encoder.Planes, numHidden, kernelSize: 3, padding: 1),
                                              torch.nn.BatchNorm2d(numHidden),
                                              torch.nn.ReLU());
             backBone = torch.nn.ModuleList<ResBlock>();

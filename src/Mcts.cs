@@ -93,6 +93,20 @@ namespace AlphaZeroTicTacToe
             }
             return 0;
         }
+
+        /// <summary>Picks a uniformly random index among those marked legal.</summary>
+        public static int SampleUniformLegal(Random rng, bool[] validMoves, int validCount)
+        {
+            int pick = rng.Next(validCount);
+            for (int i = 0; i < validMoves.Length; i++)
+            {
+                if (!validMoves[i]) continue;
+                if (pick == 0) return i;
+                pick--;
+            }
+            throw new InvalidOperationException(
+                $"SampleUniformLegal: validCount ({validCount}) disagrees with the mask.");
+        }
     }
 
     /// <summary>Shared helpers for turning raw network priors into a legal, normalised policy.</summary>
@@ -143,10 +157,10 @@ namespace AlphaZeroTicTacToe
             this.config = config;
         }
 
-        /// <summary>Returns visit-count probabilities over all actions for <paramref name="board"/>.</summary>
-        public virtual double[] Search(int[] board)
+        /// <summary>Returns visit-count probabilities over all actions for <paramref name="state"/>.</summary>
+        public virtual double[] Search(GameState state)
         {
-            Node root = new Node(game, config, board);
+            Node root = new Node(game, config, state);
 
             for (int i = 0; i < config.NumSearches; i++)
             {
@@ -156,7 +170,7 @@ namespace AlphaZeroTicTacToe
                     node = node.Select();
                 }
 
-                bool terminated = game.GetTerminated(node.Board, node.ActionTaken, out int outcome);
+                bool terminated = game.GetTerminated(node.State, node.ActionTaken, out int outcome);
                 double value = -outcome;
 
                 if (!terminated)
@@ -192,20 +206,20 @@ namespace AlphaZeroTicTacToe
         private int expandableCount;
         private double valueSum;
 
-        public int[] Board { get; }
+        public GameState State { get; }
         public int ActionTaken { get; }
         public List<Node> Children { get; } = new();
         public int VisitCount { get; private set; }
 
-        public Node(Game game, AlphaZeroConfig config, int[] board, Node? parent = null, int actionTaken = -1)
+        public Node(Game game, AlphaZeroConfig config, GameState state, Node? parent = null, int actionTaken = -1)
         {
             this.game = game;
             this.config = config;
-            this.Board = board;
+            this.State = state;
             this.parent = parent;
             this.ActionTaken = actionTaken;
-            this.expandableMoves = game.GetValidMoves(board);
-            this.expandableCount = game.CountValidMoves(board);
+            this.expandableMoves = game.GetValidMoves(state);
+            this.expandableCount = game.CountValidMoves(state);
         }
 
         public bool IsFullyExpanded() => expandableCount == 0 && Children.Count > 0;
@@ -235,23 +249,16 @@ namespace AlphaZeroTicTacToe
 
         public Node Expand()
         {
-            // Pick a uniformly random move among those not yet expanded.
-            int pick = Random.Shared.Next(expandableCount);
-            int action = -1;
-            for (int i = 0; i < expandableMoves.Length; i++)
-            {
-                if (!expandableMoves[i]) continue;
-                if (pick == 0) { action = i; break; }
-                pick--;
-            }
+            // Pick a uniformly random action among those not yet expanded.
+            int action = Sampling.SampleUniformLegal(Random.Shared, expandableMoves, expandableCount);
 
             expandableMoves[action] = false;
             expandableCount--;
 
-            int[] childBoard = game.GetNextState(Board, action, 1);
-            childBoard = game.ChangePerspective(childBoard, -1);
+            GameState childState = game.GetNextState(State, action, 1);
+            childState = game.ChangePerspective(childState, -1);
 
-            Node child = new Node(game, config, childBoard, this, action);
+            Node child = new Node(game, config, childState, this, action);
             Children.Add(child);
             return child;
         }
@@ -259,26 +266,21 @@ namespace AlphaZeroTicTacToe
         /// <summary>Plays the position out with uniformly random moves and returns the outcome.</summary>
         public int Simulate()
         {
-            bool terminated = game.GetTerminated(Board, ActionTaken, out int outcome);
+            bool terminated = game.GetTerminated(State, ActionTaken, out int outcome);
             int value = -outcome;
             if (terminated) return value;
 
-            int[] rollout = (int[])Board.Clone();
+            GameState rollout = State;
             int rolloutPlayer = 1;
 
             while (true)
             {
-                int remaining = game.CountValidMoves(rollout);
-                int pick = Random.Shared.Next(remaining);
-                int action = -1;
-                for (int i = 0; i < rollout.Length; i++)
-                {
-                    if (rollout[i] != 0) continue;
-                    if (pick == 0) { action = i; break; }
-                    pick--;
-                }
+                // Must go through the mask: the legal-action count includes the pie-rule swap,
+                // which is not a cell, so scanning only the board would mis-index.
+                bool[] valid = game.GetValidMoves(rollout);
+                int action = Sampling.SampleUniformLegal(Random.Shared, valid, game.CountValidMoves(rollout));
 
-                rollout[action] = rolloutPlayer;     // safe: rollout is a private copy
+                rollout = game.GetNextState(rollout, action, rolloutPlayer);
                 terminated = game.GetTerminated(rollout, action, out outcome);
                 value = outcome;
                 if (rolloutPlayer == -1) value = -value;
@@ -304,22 +306,54 @@ namespace AlphaZeroTicTacToe
         private readonly NNNode? parent;
         private readonly double prior;
         private double valueSum;
+        private GameState? state;
 
-        public int[] Board { get; }
         public int ActionTaken { get; }
         public List<NNNode> Children { get; } = new();
         public int VisitCount { get; private set; }
 
-        public NNNode(Game game, AlphaZeroConfig config, int[] board,
-                      NNNode? parent = null, int actionTaken = -1, double prior = 0, int visitCount = 0)
+        /// <summary>
+        /// The position at this node, derived from the parent on first access and then cached.
+        /// Expansion creates a child per legal action — 65 of them here — but a search only ever
+        /// visits a handful, so materialising every child's board up front would allocate tens of
+        /// gigabytes per move. Nodes are always reached through their parent, which has already
+        /// been materialised, so this stays O(1).
+        /// </summary>
+        public GameState State
+        {
+            get
+            {
+                if (state == null)
+                {
+                    GameState next = game.GetNextState(parent!.State, ActionTaken, 1);
+                    state = game.ChangePerspective(next, -1);
+                }
+                return state.Value;
+            }
+        }
+
+        /// <summary>Creates a search root from a known position.</summary>
+        public NNNode(Game game, AlphaZeroConfig config, GameState state, int visitCount = 0)
         {
             this.game = game;
             this.config = config;
-            this.Board = board;
+            this.state = state;
+            this.parent = null;
+            this.ActionTaken = -1;
+            this.prior = 0;
+            this.VisitCount = visitCount;
+        }
+
+        /// <summary>Creates a child; its position is computed lazily from <paramref name="parent"/>.</summary>
+        private NNNode(Game game, AlphaZeroConfig config, NNNode parent, int actionTaken, double prior)
+        {
+            this.game = game;
+            this.config = config;
+            this.state = null;
             this.parent = parent;
             this.ActionTaken = actionTaken;
             this.prior = prior;
-            this.VisitCount = visitCount;
+            this.VisitCount = 0;
         }
 
         public bool IsFullyExpanded() => Children.Count > 0;
@@ -348,16 +382,13 @@ namespace AlphaZeroTicTacToe
             return best!;
         }
 
-        /// <summary>Creates one child per action with non-zero prior.</summary>
+        /// <summary>Creates one child per action with non-zero prior. No boards are built here.</summary>
         public void Expand(float[] policy)
         {
             for (int action = 0; action < policy.Length; action++)
             {
                 if (policy[action] <= 0) continue;
-
-                int[] childBoard = game.GetNextState(Board, action, 1);
-                childBoard = game.ChangePerspective(childBoard, -1);
-                Children.Add(new NNNode(game, config, childBoard, this, action, policy[action]));
+                Children.Add(new NNNode(game, config, this, action, policy[action]));
             }
         }
 
@@ -390,33 +421,33 @@ namespace AlphaZeroTicTacToe
             this.encoder = encoder;
         }
 
-        /// <summary>One network call for one board. Returns the softmaxed priors and the value.</summary>
-        private (float[] policy, float value) Evaluate(int[] board)
+        /// <summary>One network call for one position. Returns the softmaxed priors and the value.</summary>
+        private (float[] policy, float value) Evaluate(GameState state)
         {
             using var scope = torch.NewDisposeScope();
             using (torch.no_grad())
             {
-                var output = model.forward(encoder.Encode(board, model.Device));
+                var output = model.forward(encoder.Encode(state, model.Device));
                 float[] policy = torch.softmax(output.Item1, 1).cpu().data<float>().ToArray();
                 float value = output.Item2.cpu().data<float>()[0];
                 return (policy, value);
             }
         }
 
-        public double[] Search(int[] board)
+        public double[] Search(GameState state)
         {
             // visitCount starts at 1 so the sqrt(parent visits) term in PUCT is non-zero on the
             // first simulation; with 0 every child scores exactly 0 and the priors are ignored.
             // This matches NNMCTSParallel, which is the path the network was trained with.
-            NNNode root = new NNNode(game, config, board, visitCount: 1);
+            NNNode root = new NNNode(game, config, state, visitCount: 1);
 
-            (float[] rootPolicy, _) = Evaluate(board);
+            (float[] rootPolicy, _) = Evaluate(state);
             if (config.DirichletEpsilon > 0)
             {
                 float[] noise = Sampling.Dirichlet(Random.Shared, game.ActionSize, config.DirichletAlpha);
                 PolicyMath.AddDirichletNoise(rootPolicy, noise, config.DirichletEpsilon);
             }
-            PolicyMath.MaskAndNormalize(rootPolicy, game.GetValidMoves(board));
+            PolicyMath.MaskAndNormalize(rootPolicy, game.GetValidMoves(state));
             root.Expand(rootPolicy);
 
             for (int i = 0; i < config.NumSearches; i++)
@@ -427,13 +458,13 @@ namespace AlphaZeroTicTacToe
                     node = node.Select();
                 }
 
-                bool terminated = game.GetTerminated(node.Board, node.ActionTaken, out int outcome);
+                bool terminated = game.GetTerminated(node.State, node.ActionTaken, out int outcome);
                 double value = -outcome;
 
                 if (!terminated)
                 {
-                    (float[] policy, float leafValue) = Evaluate(node.Board);
-                    PolicyMath.MaskAndNormalize(policy, game.GetValidMoves(node.Board));
+                    (float[] policy, float leafValue) = Evaluate(node.State);
+                    PolicyMath.MaskAndNormalize(policy, game.GetValidMoves(node.State));
                     value = leafValue;
                     node.Expand(policy);
                 }
@@ -478,19 +509,19 @@ namespace AlphaZeroTicTacToe
         }
 
         /// <summary>
-        /// The single tensor boundary: encode a batch of boards, run the network, and bring the
-        /// results back as plain arrays in one transfer.
+        /// The single tensor boundary: encode a batch of positions, run the network, and bring
+        /// the results back as plain arrays in one transfer.
         /// </summary>
-        private (float[][] policies, float[] values) Evaluate(IReadOnlyList<int[]> boards)
+        private (float[][] policies, float[] values) Evaluate(IReadOnlyList<GameState> states)
         {
             using var scope = torch.NewDisposeScope();
             using (torch.no_grad())
             {
-                var output = model.forward(encoder.Encode(boards, model.Device));
+                var output = model.forward(encoder.Encode(states, model.Device));
                 float[] flatPolicy = torch.softmax(output.Item1, 1).cpu().data<float>().ToArray();
                 float[] flatValue = output.Item2.cpu().data<float>().ToArray();
 
-                int n = boards.Count;
+                int n = states.Count;
                 int actions = game.ActionSize;
                 float[][] policies = new float[n][];
                 for (int i = 0; i < n; i++)
@@ -502,16 +533,16 @@ namespace AlphaZeroTicTacToe
             }
         }
 
-        public void Search(IReadOnlyList<int[]> neutralBoards, SPG[] spGames)
+        public void Search(IReadOnlyList<GameState> neutralStates, SPG[] spGames)
         {
-            if (neutralBoards.Count != spGames.Length)
+            if (neutralStates.Count != spGames.Length)
             {
                 throw new ArgumentException(
-                    $"Expected one board per game, got {neutralBoards.Count} boards for {spGames.Length} games.");
+                    $"Expected one position per game, got {neutralStates.Count} for {spGames.Length} games.");
             }
 
             // --- Root: one batched evaluation for every game ---
-            (float[][] rootPolicies, _) = Evaluate(neutralBoards);
+            (float[][] rootPolicies, _) = Evaluate(neutralStates);
 
             for (int i = 0; i < spGames.Length; i++)
             {
@@ -521,9 +552,9 @@ namespace AlphaZeroTicTacToe
                     float[] noise = Sampling.Dirichlet(Random.Shared, game.ActionSize, config.DirichletAlpha);
                     PolicyMath.AddDirichletNoise(policy, noise, config.DirichletEpsilon);
                 }
-                PolicyMath.MaskAndNormalize(policy, game.GetValidMoves(neutralBoards[i]));
+                PolicyMath.MaskAndNormalize(policy, game.GetValidMoves(neutralStates[i]));
 
-                spGames[i].Root = new NNNode(game, config, neutralBoards[i], visitCount: 1);
+                spGames[i].Root = new NNNode(game, config, neutralStates[i], visitCount: 1);
                 spGames[i].Root!.Expand(policy);
             }
 
@@ -540,7 +571,7 @@ namespace AlphaZeroTicTacToe
                         node = node.Select();
                     }
 
-                    bool terminated = game.GetTerminated(node.Board, node.ActionTaken, out int outcome);
+                    bool terminated = game.GetTerminated(node.State, node.ActionTaken, out int outcome);
                     if (terminated)
                     {
                         node.Backpropagate(-outcome);
@@ -559,16 +590,16 @@ namespace AlphaZeroTicTacToe
                 }
                 if (pending.Count == 0) continue;
 
-                List<int[]> leafBoards = new(pending.Count);
-                foreach (int j in pending) leafBoards.Add(spGames[j].Node!.Board);
+                List<GameState> leafStates = new(pending.Count);
+                foreach (int j in pending) leafStates.Add(spGames[j].Node!.State);
 
-                (float[][] policies, float[] values) = Evaluate(leafBoards);
+                (float[][] policies, float[] values) = Evaluate(leafStates);
 
                 for (int k = 0; k < pending.Count; k++)
                 {
                     NNNode node = spGames[pending[k]].Node!;
                     float[] policy = policies[k];
-                    PolicyMath.MaskAndNormalize(policy, game.GetValidMoves(node.Board));
+                    PolicyMath.MaskAndNormalize(policy, game.GetValidMoves(node.State));
                     node.Expand(policy);
                     node.Backpropagate(values[k]);
                 }
@@ -576,34 +607,34 @@ namespace AlphaZeroTicTacToe
         }
     }
 
-    /// <summary>Self-Play Game: per-game board and the memory of positions visited.</summary>
+    /// <summary>Self-Play Game: per-game position and the memory of positions visited.</summary>
     public class SPG
     {
-        public int[] Board { get; set; }
+        public GameState State { get; set; }
         public NNNode? Root { get; set; }
         public NNNode? Node { get; set; }
         public bool Terminated { get; set; }
 
-        private readonly List<int[]> boardsMemory = new();
+        private readonly List<GameState> statesMemory = new();
         private readonly List<double[]> probsMemory = new();
         private readonly List<int> playersMemory = new();
 
         public SPG(Game game)
         {
-            Board = game.GetInitialState();
+            State = game.GetInitialState();
             Root = null;
             Node = null;
             Terminated = false;
         }
 
-        public void AddEntry(int[] board, double[] probs, int player)
+        public void AddEntry(GameState state, double[] probs, int player)
         {
-            boardsMemory.Add(board);
+            statesMemory.Add(state);
             probsMemory.Add(probs);
             playersMemory.Add(player);
         }
 
-        public IReadOnlyList<int[]> GetBoards() => boardsMemory;
+        public IReadOnlyList<GameState> GetStates() => statesMemory;
         public IReadOnlyList<double[]> GetProbs() => probsMemory;
         public IReadOnlyList<int> GetPlayers() => playersMemory;
     }
