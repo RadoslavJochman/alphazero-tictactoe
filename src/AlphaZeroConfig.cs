@@ -13,7 +13,7 @@ namespace AlphaZeroTicTacToe
         /// MCTS simulations per move. This sets the quality of the policy targets the network
         /// learns to imitate, so it matters more than network size.
         /// </summary>
-        public int NumSearches { get; init; } = 2500; // 300 for training
+        public int NumSearches { get; init; } = 500;
 
         /// <summary>Residual blocks in the network.</summary>
         public int NumResBlocks { get; init; } = 6;
